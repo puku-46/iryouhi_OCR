@@ -1,0 +1,444 @@
+import datetime
+import hashlib
+import hmac
+import io
+import json
+import re
+import unicodedata
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+from kakeibo_sync import monthly_totals, sync_month_to_kakeibo
+
+st.set_page_config(page_title="医療費アプリ", page_icon="🏥")
+
+# ==========================================
+# 設定
+# ==========================================
+MED_FILE = Path(__file__).parent / "iryohi.csv"      # ローカル実行用（スプレッドシート未設定のとき）
+MED_SHEET = "医療明細"
+HEADERS = ["日付", "受診者", "医療機関", "金額", "支払方法", "診療内容", "メモ", "登録日時"]
+PAY_METHODS = ["現金", "カード", "QR"]
+QR_AS_CARD = False      # QR決済の支払い元がクレジットカードなら True（カード利用額に含める）
+CAT_OPTIONS = ["診察", "検査", "処置・手術", "投薬・調剤", "歯科", "入院", "その他"]
+
+# 診療内容を、読み取った文字から自動で推測するためのキーワード
+CAT_KEYWORDS = {
+    "診察": r"初診|再診|診察|外来",
+    "検査": r"検査|X線|Ｘ線|レントゲン|CT|MRI|血液",
+    "処置・手術": r"処置|注射|手術|点滴",
+    "投薬・調剤": r"調剤|薬剤|処方|薬局",
+    "歯科": r"歯科|歯",
+    "入院": r"入院",
+}
+AMOUNT_KEYS = ["窓口負担", "自己負担", "ご請求", "請求額", "請求金額", "領収金額", "領収額", "お支払", "支払額", "合計"]
+
+
+# ==========================================
+# パスワード（Secrets に APP_PASSWORD があるときだけ入力を求める）
+# ==========================================
+@st.cache_resource
+def _login_failures():
+    return []
+
+
+def check_password():
+    try:
+        password = st.secrets.get("APP_PASSWORD")
+    except Exception:
+        password = None
+    if not password:
+        return True
+    if st.session_state.get("authed"):
+        return True
+    now = datetime.datetime.now().timestamp()
+    fails = _login_failures()
+    fails[:] = [t for t in fails if now - t < 600]
+    if len(fails) >= 10:
+        st.error("パスワードの入力失敗が続いたため、しばらく入力できません。10分ほど待ってからお試しください。")
+        return False
+    entered = st.text_input("パスワード", type="password")
+    if entered:
+        if hmac.compare_digest(entered.encode("utf-8"), str(password).encode("utf-8")):
+            st.session_state["authed"] = True
+            st.rerun()
+        else:
+            fails.append(now)
+            st.error("パスワードが違います。")
+    return False
+
+
+# ==========================================
+# 保存先（医療費専用のスプレッドシート / ローカルCSV）
+# ==========================================
+def use_sheets():
+    try:
+        return "gspread" in st.secrets and "MEDICAL_SPREADSHEET_ID" in st.secrets
+    except Exception:
+        return False
+
+
+@st.cache_resource
+def get_ws():
+    import gspread
+
+    creds = json.loads(st.secrets["gspread"]["json_secrets"])
+    gc = gspread.service_account_from_dict(creds)
+    sh = gc.open_by_key(st.secrets["MEDICAL_SPREADSHEET_ID"])
+    try:
+        ws = sh.worksheet(MED_SHEET)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=MED_SHEET, rows=1000, cols=10)
+    if not ws.get_all_values():
+        ws.update(range_name="A1", values=[list(HEADERS)])
+    return ws
+
+
+def normalize(df):
+    df = df.reindex(columns=HEADERS).copy()
+    df["日付"] = pd.to_datetime(df["日付"], errors="coerce")
+    df = df.dropna(subset=["日付"])
+    df["金額"] = pd.to_numeric(df["金額"], errors="coerce").fillna(0).astype(int)
+    for c in HEADERS:
+        if c not in ("日付", "金額"):
+            df[c] = df[c].fillna("").astype(str)
+    return df.reset_index(drop=True)
+
+
+def read_fresh():
+    if use_sheets():
+        vals = get_ws().get_all_values()
+        if len(vals) < 2:
+            return normalize(pd.DataFrame(columns=HEADERS))
+        header = [str(h).strip() for h in vals[0]]
+        body = [(list(r) + [""] * len(header))[: len(header)] for r in vals[1:]]
+        return normalize(pd.DataFrame(body, columns=header))
+    if not MED_FILE.exists():
+        return normalize(pd.DataFrame(columns=HEADERS))
+    return normalize(pd.read_csv(MED_FILE, encoding="utf_8_sig", dtype=str, keep_default_na=False))
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def load_data():
+    return read_fresh()
+
+
+def write_all(df):
+    out = df.reindex(columns=HEADERS).copy()
+    out["日付"] = pd.to_datetime(out["日付"]).dt.strftime("%Y-%m-%d")
+    if use_sheets():
+        ws = get_ws()
+        ws.clear()
+        o = out.astype(object).where(out.notna(), "")
+        ws.update(range_name="A1", values=[list(HEADERS)] + o.values.tolist())
+    else:
+        out.to_csv(MED_FILE, index=False, encoding="utf_8_sig")
+    st.cache_data.clear()
+
+
+def append_row(record):
+    if use_sheets():
+        get_ws().append_row([record[c] for c in HEADERS], value_input_option="RAW")
+        st.cache_data.clear()
+    else:
+        df = read_fresh()
+        df["日付"] = df["日付"].dt.strftime("%Y-%m-%d")
+        df = pd.concat([df, pd.DataFrame([record])], ignore_index=True)
+        write_all(normalize(df))
+
+
+def sync_kakeibo(ym):
+    """その月の合計を家計簿に反映する。設定がなければ何もしない。失敗しても医療費の保存は残る。"""
+    try:
+        if "KAKEIBO_SPREADSHEET_ID" not in st.secrets:
+            return None, None
+    except Exception:
+        return None, None
+    try:
+        total, card = monthly_totals(read_fresh(), ym, QR_AS_CARD)
+        return sync_month_to_kakeibo(ym, total, card), None
+    except Exception as e:
+        return None, f"家計簿への反映に失敗しました（{type(e).__name__}）。保存自体はできています。"
+
+
+# ==========================================
+# OCR（Tesseract）
+# ==========================================
+@st.cache_data(ttl=600, show_spinner="読み取り中…")
+def ocr_cached(img_bytes, psm, binarize):
+    import pytesseract
+    from PIL import Image, ImageOps
+
+    try:
+        cmd = st.secrets.get("TESSERACT_CMD")
+        if cmd:
+            pytesseract.pytesseract.tesseract_cmd = cmd
+    except Exception:
+        pass
+
+    img = Image.open(io.BytesIO(img_bytes))
+    img = ImageOps.exif_transpose(img).convert("L")
+    w, h = img.size
+    longest = max(w, h)
+    if longest > 2600:                      # 大きすぎる写真は縮小（速度のため）
+        r = 2600 / longest
+        img = img.resize((int(w * r), int(h * r)))
+    elif longest < 1200:                    # 小さい画像は拡大
+        img = img.resize((w * 2, h * 2))
+    img = ImageOps.autocontrast(img)
+    if binarize:
+        mean = sum(img.resize((64, 64)).getdata()) / (64 * 64)
+        t = mean * 0.85
+        img = img.point(lambda p: 255 if p > t else 0)
+    try:
+        raw = pytesseract.image_to_string(img, lang="jpn+eng", config=f"--psm {psm}")
+    except pytesseract.TesseractNotFoundError:
+        return "__NOT_FOUND__"
+    return raw
+
+
+def normalize_text(t):
+    t = unicodedata.normalize("NFKC", t)
+    # 日本語OCRは文字の間に空白が入りがちなので、日本語どうしの間の空白は消す
+    return re.sub(r"(?<=[^\x00-\x7f])[ \t]+(?=[^\x00-\x7f])", "", t)
+
+
+def find_dates(text):
+    found = []
+    for y, m, d in re.findall(r"令和\s*(\d{1,2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text):
+        try:
+            found.append(datetime.date(2018 + int(y), int(m), int(d)))
+        except ValueError:
+            pass
+    for y, m, d in re.findall(r"(20\d{2})\s*[年/\-.]\s*(\d{1,2})\s*[月/\-.]\s*(\d{1,2})", text):
+        try:
+            found.append(datetime.date(int(y), int(m), int(d)))
+        except ValueError:
+            pass
+    return found
+
+
+def find_amounts(text):
+    num = re.compile(r"(\d{1,3}(?:,\d{3})+|\d{2,7})")
+    lines = text.splitlines()
+    cands = []
+
+    def add(s):
+        v = int(s.replace(",", ""))
+        if 10 <= v <= 2_000_000 and v not in cands:
+            cands.append(v)
+
+    for key in AMOUNT_KEYS:                       # 「請求額」などの言葉の近くにある数字を優先
+        for i, line in enumerate(lines):
+            if key in line:
+                found = num.findall(line)
+                if not found and i + 1 < len(lines):
+                    found = num.findall(lines[i + 1])
+                for n in found:
+                    add(n)
+    for m in re.finditer(r"¥\s*(\d[\d,]*)|(\d[\d,]*)\s*円", text):   # 円マークのついた数字
+        add(m.group(1) or m.group(2))
+    return cands[:8]
+
+
+def find_hospital(text):
+    for line in text.splitlines():
+        line = line.strip()
+        if re.search(r"病院|医院|クリニック|診療所|薬局|歯科|医療センター|ファーマシー", line) and 2 <= len(line) <= 40:
+            return line
+    return ""
+
+
+def guess_categories(text, hospital):
+    cats = [c for c, kw in CAT_KEYWORDS.items() if re.search(kw, text)]
+    if "薬局" in hospital and "投薬・調剤" not in cats:
+        cats.append("投薬・調剤")
+    return cats
+
+
+# ==========================================
+# 画面
+# ==========================================
+st.title("🏥 医療費アプリ")
+
+if not check_password():
+    st.stop()
+
+if use_sheets():
+    st.caption("💾 保存先：医療費専用のGoogleスプレッドシート")
+else:
+    st.caption("💾 保存先：このアプリ内のCSV（テスト用。公開環境では再起動で消えます）")
+
+tab1, tab2 = st.tabs(["📷 読み取り・登録", "📋 履歴・月合計"])
+
+# ---------- タブ1：読み取り・登録 ----------
+with tab1:
+    flash = st.session_state.pop("flash", None)
+    if flash:
+        st.success(flash)
+
+    df_med = load_data()
+    today = datetime.date.today()
+    ver = st.session_state.get("uploader_ver", 0)
+
+    up = st.file_uploader(
+        "領収書・明細書の写真（スマホでは「写真を撮る」も選べます）",
+        type=["jpg", "jpeg", "png"],
+        key=f"uploader_{ver}",
+    )
+
+    text, dates, amounts, hospital, cats = "", [], [], "", []
+    ks = "manual"
+    if up is not None:
+        data = up.getvalue()
+        with st.expander("読み取り設定（うまく読めないときに変えてみてください）"):
+            psm = st.selectbox(
+                "読み取りモード",
+                [6, 4, 3, 11],
+                format_func=lambda x: {6: "標準（ひとかたまりの文章）", 4: "段組み・表が多い", 3: "自動", 11: "文字がばらばらにある"}[x],
+            )
+            binarize = st.checkbox("白黒にして読む（影や色つきの用紙のとき）")
+        ks = f"{hashlib.md5(data).hexdigest()[:10]}_{psm}_{int(binarize)}"
+
+        raw = ocr_cached(data, psm, binarize)
+        if raw == "__NOT_FOUND__":
+            st.error("Tesseract が見つかりません。packages.txt（または本体のインストール）を確認してください。")
+        else:
+            text = normalize_text(raw)
+            dates = find_dates(text)
+            amounts = find_amounts(text)
+            hospital = find_hospital(text)
+            cats = guess_categories(text, hospital)
+        st.image(data, caption="アップロードした画像")
+        with st.expander("読み取った文字（読み取り精度の確認用）", expanded=True):
+            st.text(text if text.strip() else "（文字を読み取れませんでした）")
+        st.caption("↓ 読み取り結果から自動で入れた内容です。違っていたら直してから登録してください。")
+    else:
+        st.info("写真を選ぶと自動で読み取ります。写真なしで、下の欄に手入力もできます。")
+
+    default_date = next((d for d in dates if d <= today), today)
+    past_people = sorted({p for p in df_med["受診者"] if p})
+
+    d_in = st.date_input("診療日", default_date, key=f"d_{ks}")
+    pc1, pc2 = st.columns(2)
+    with pc1:
+        picked_person = st.selectbox("受診者", [""] + past_people, key=f"pp_{ks}")
+    with pc2:
+        new_person = st.text_input("受診者（新しい人はこちらに入力）", key=f"np_{ks}")
+    hosp = st.text_input("医療機関", value=hospital, key=f"h_{ks}")
+    amt = st.number_input(
+        "窓口で支払った金額（円）", min_value=0, step=10,
+        value=int(amounts[0]) if amounts else 0, key=f"a_{ks}",
+    )
+    if len(amounts) > 1:
+        st.caption("他の金額の候補： " + " / ".join(f"{a:,}円" for a in amounts[1:]))
+    pay = st.radio("支払方法", PAY_METHODS, horizontal=True, key=f"pay_{ks}")
+    cats_sel = st.multiselect("診療内容", CAT_OPTIONS, default=cats, key=f"c_{ks}")
+    memo = st.text_input("メモ（任意）", key=f"m_{ks}")
+
+    if st.button("登録する", type="primary", key=f"save_{ks}"):
+        person = new_person.strip() or picked_person
+        if not person:
+            st.warning("受診者を選ぶか入力してください。")
+        elif amt == 0:
+            st.warning("金額が0円です。金額を入力してください。")
+        else:
+            dup = bool(
+                (
+                    (df_med["日付"] == pd.Timestamp(d_in))
+                    & (df_med["医療機関"] == hosp.strip())
+                    & (df_med["金額"] == int(amt))
+                ).any()
+            )
+            append_row({
+                "日付": d_in.strftime("%Y-%m-%d"),
+                "受診者": person,
+                "医療機関": hosp.strip(),
+                "金額": int(amt),
+                "支払方法": pay,
+                "診療内容": "・".join(cats_sel),
+                "メモ": memo.strip(),
+                "登録日時": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            ym = d_in.strftime("%Y-%m")
+            result, err = sync_kakeibo(ym)
+            msg = "登録しました。"
+            if result:
+                msg += f"家計簿の{ym}の医療費を{result}しました。"
+            if err:
+                msg += " ⚠️ " + err
+            if dup:
+                msg += " ⚠️ 同じ日付・医療機関・金額の記録がすでにありました。重複でないか履歴で確認してください。"
+            st.session_state["flash"] = msg
+            st.session_state["uploader_ver"] = ver + 1     # 写真の選択をリセット
+            st.rerun()
+
+# ---------- タブ2：履歴・月合計 ----------
+with tab2:
+    df_all = load_data()
+    if df_all.empty:
+        st.info("まだ記録がありません。")
+    else:
+        df_all = df_all.copy()
+        df_all["年月"] = df_all["日付"].dt.strftime("%Y-%m")
+        months = sorted(df_all["年月"].unique(), reverse=True)
+        sel = st.selectbox("表示する月", months, key="med_month")
+        dfm = df_all[df_all["年月"] == sel]
+
+        total, card = monthly_totals(df_all, sel, QR_AS_CARD)
+        m1, m2 = st.columns(2)
+        m1.metric(f"{sel} の医療費合計", f"{total:,} 円")
+        m2.metric("うちカード利用額", f"{card:,} 円")
+
+        st.caption("値はダブルクリックで直せます。削除は「削除」列にチェックを入れて保存してください。")
+        view = dfm[HEADERS].copy()
+        view["日付"] = view["日付"].dt.strftime("%Y-%m-%d")
+        view.insert(0, "削除", False)
+        ever = st.session_state.get("med_editor_ver", 0)
+        edited = st.data_editor(
+            view,
+            num_rows="fixed",
+            column_config={
+                "支払方法": st.column_config.SelectboxColumn(options=PAY_METHODS),
+                "登録日時": st.column_config.TextColumn(disabled=True),
+            },
+            key=f"med_editor_{sel}_{ever}",
+        )
+        if st.button("変更を確定して保存する", type="primary", key="med_save"):
+            keep = normalize(edited[~edited["削除"].fillna(False).astype(bool)].drop(columns="削除"))
+            fresh = read_fresh()
+            fresh_ym = fresh["日付"].dt.strftime("%Y-%m")
+            other = fresh[fresh_ym != sel]
+            write_all(pd.concat([other, keep], ignore_index=True))
+            touched = {sel} | set(keep["日付"].dt.strftime("%Y-%m"))
+            errs = []
+            for ym in sorted(touched):
+                _, err = sync_kakeibo(ym)
+                if err:
+                    errs.append(err)
+            st.session_state["med_editor_ver"] = ever + 1
+            st.session_state["flash_hist"] = "更新しました。" + (" ⚠️ " + errs[0] if errs else "")
+            st.rerun()
+
+        fh = st.session_state.pop("flash_hist", None)
+        if fh:
+            st.success(fh)
+
+        if st.button("この月の合計を家計簿へ反映し直す", key="med_resync"):
+            result, err = sync_kakeibo(sel)
+            if err:
+                st.warning(err)
+            elif result:
+                st.success(f"家計簿の{sel}の医療費を{result}しました。")
+            else:
+                st.info("家計簿への連携設定（KAKEIBO_SPREADSHEET_ID）がないため、反映していません。")
+
+        st.divider()
+        st.subheader("👤 年間の受診者別集計")
+        years = sorted({y[:4] for y in df_all["年月"]}, reverse=True)
+        year = st.selectbox("年", years, key="med_year")
+        dy = df_all[df_all["年月"].str.startswith(year)]
+        st.dataframe(dy.groupby("受診者")["金額"].agg(合計金額="sum", 回数="size"))
+        st.caption(f"{year}年の合計: {int(dy['金額'].sum()):,} 円")
