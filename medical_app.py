@@ -91,12 +91,16 @@ def get_ws():
         ws = sh.worksheet(MED_SHEET)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=MED_SHEET, rows=1000, cols=10)
-    if not ws.get_all_values():
+    vals = ws.get_all_values()
+    if not vals:
         ws.update(range_name="A1", values=[list(HEADERS)])
+    elif [str(h).strip() for h in vals[0][: len(HEADERS)]] != list(HEADERS):
+        ws.insert_row(list(HEADERS), 1)          # 見出し行が無ければ、先頭に挿入する
     return ws
 
 
 def normalize(df):
+    df = df.loc[:, ~df.columns.duplicated()]      # 見出しが重複していても、最初の列だけを使う
     df = df.reindex(columns=HEADERS).copy()
     df["日付"] = pd.to_datetime(df["日付"], errors="coerce")
     df = df.dropna(subset=["日付"])
@@ -140,7 +144,7 @@ def write_all(df):
 
 def append_row(record):
     if use_sheets():
-        get_ws().append_row([record[c] for c in HEADERS], value_input_option="RAW")
+        get_ws().append_row([record[c] for c in HEADERS], value_input_option="RAW", table_range="A1")
         st.cache_data.clear()
     else:
         df = read_fresh()
@@ -166,10 +170,64 @@ def sync_kakeibo(ym):
 # ==========================================
 # OCR（Tesseract）
 # ==========================================
-@st.cache_data(ttl=600, show_spinner="読み取り中…")
-def ocr_cached(img_bytes, psm, binarize):
-    import pytesseract
+def crop_document(bgr):
+    """写真から、領収書（明るくて色のうすい紙）の部分だけを切り出して、まっすぐに補正する。見つからなければ元の画像を返す。"""
+    import cv2
+    import numpy as np
+
+    h, w = bgr.shape[:2]
+    scale = 800 / max(h, w)
+    small = cv2.resize(bgr, (int(w * scale), int(h * scale)))
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    sat = cv2.GaussianBlur(hsv[:, :, 1], (9, 9), 0)
+    val = cv2.GaussianBlur(hsv[:, :, 2], (9, 9), 0)
+    mask = ((sat < 14) & (val > 170)).astype(np.uint8) * 255      # 紙＝色がうすくて明るい
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return bgr
+    c = max(cnts, key=cv2.contourArea)
+    if cv2.contourArea(c) < 0.12 * small.shape[0] * small.shape[1]:
+        return bgr
+    box = cv2.boxPoints(cv2.minAreaRect(c)) / scale
+    s_ = box.sum(axis=1)
+    d_ = np.diff(box, axis=1).ravel()
+    pts = np.array(
+        [box[np.argmin(s_)], box[np.argmin(d_)], box[np.argmax(s_)], box[np.argmax(d_)]],
+        dtype="float32",
+    )
+    wd = int(max(np.linalg.norm(pts[0] - pts[1]), np.linalg.norm(pts[3] - pts[2])))
+    ht = int(max(np.linalg.norm(pts[0] - pts[3]), np.linalg.norm(pts[1] - pts[2])))
+    if wd < 300 or ht < 300:
+        return bgr
+    dst = np.array([[0, 0], [wd - 1, 0], [wd - 1, ht - 1], [0, ht - 1]], dtype="float32")
+    return cv2.warpPerspective(bgr, cv2.getPerspectiveTransform(pts, dst), (wd, ht))
+
+
+def prepare_image(img_bytes, autocrop=True):
+    """アップロードされた写真を、読み取り用のPIL画像にする（任意で領収書だけを切り抜く）"""
     from PIL import Image, ImageOps
+
+    if autocrop:
+        try:
+            import cv2
+            import numpy as np
+
+            arr = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
+            if arr is not None:
+                arr = crop_document(arr)
+                return Image.fromarray(cv2.cvtColor(arr, cv2.COLOR_BGR2RGB))
+        except Exception:
+            pass                                  # 切り抜きに失敗したら、元の写真をそのまま使う
+    return ImageOps.exif_transpose(Image.open(io.BytesIO(img_bytes)))
+
+
+@st.cache_data(ttl=600, show_spinner="読み取り中…")
+def ocr_cached(img_bytes, psm, binarize, autocrop):
+    import pytesseract
+    from PIL import ImageOps
 
     try:
         cmd = st.secrets.get("TESSERACT_CMD")
@@ -178,15 +236,15 @@ def ocr_cached(img_bytes, psm, binarize):
     except Exception:
         pass
 
-    img = Image.open(io.BytesIO(img_bytes))
-    img = ImageOps.exif_transpose(img).convert("L")
+    img = prepare_image(img_bytes, autocrop).convert("L")
     w, h = img.size
     longest = max(w, h)
     if longest > 2600:                      # 大きすぎる写真は縮小（速度のため）
         r = 2600 / longest
         img = img.resize((int(w * r), int(h * r)))
-    elif longest < 1200:                    # 小さい画像は拡大
-        img = img.resize((w * 2, h * 2))
+    elif longest < 1600:                    # 小さい画像は拡大
+        r = 2000 / longest
+        img = img.resize((int(w * r), int(h * r)))
     img = ImageOps.autocontrast(img)
     if binarize:
         mean = sum(img.resize((64, 64)).getdata()) / (64 * 64)
@@ -207,48 +265,77 @@ def normalize_text(t):
 
 def find_dates(text):
     found = []
-    for y, m, d in re.findall(r"令和\s*(\d{1,2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text):
+
+    def add(y, m, d):
         try:
-            found.append(datetime.date(2018 + int(y), int(m), int(d)))
+            found.append(datetime.date(y, m, d))
         except ValueError:
             pass
+
+    for y, m, d in re.findall(r"令和\s*(元|\d{1,2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text):
+        add(2018 + (1 if y == "元" else int(y)), int(m), int(d))
     for y, m, d in re.findall(r"(20\d{2})\s*[年/\-.]\s*(\d{1,2})\s*[月/\-.]\s*(\d{1,2})", text):
-        try:
-            found.append(datetime.date(int(y), int(m), int(d)))
-        except ValueError:
-            pass
+        add(int(y), int(m), int(d))
+    for y, m, d in re.findall(r"\bR\s*(\d{1,2})\s*[./]\s*(\d{1,2})\s*[./]\s*(\d{1,2})", text):
+        add(2018 + int(y), int(m), int(d))
     return found
+
+
+# 金額の近くにある言葉（強い＝3点、弱い＝1点）。同じ金額が何回も出てくるほど、確からしいとみなす
+STRONG_KEYS = ["領収金額", "領収額", "請求金額", "請求額", "ご請求", "窓口負担", "自己負担", "負担額", "負担金", "お支払", "支払額"]
+WEAK_KEYS = ["合計"]
 
 
 def find_amounts(text):
     num = re.compile(r"(\d{1,3}(?:,\d{3})+|\d{2,7})")
     lines = text.splitlines()
-    cands = []
+    score, order = {}, []
 
-    def add(s):
+    def add(s, w):
         v = int(s.replace(",", ""))
-        if 10 <= v <= 2_000_000 and v not in cands:
-            cands.append(v)
+        if 10 <= v <= 2_000_000:
+            if v not in score:
+                score[v] = 0
+                order.append(v)
+            score[v] += w
 
-    for key in AMOUNT_KEYS:                       # 「請求額」などの言葉の近くにある数字を優先
-        for i, line in enumerate(lines):
-            if key in line:
-                found = num.findall(line)
-                if not found and i + 1 < len(lines):
-                    found = num.findall(lines[i + 1])
-                for n in found:
-                    add(n)
+    def first_number(s):
+        for m in num.finditer(s):
+            if s[m.end(): m.end() + 1] != "点":        # 「82点」のような点数は金額ではない
+                return m.group(1)
+        return None
+
+    for keys, w in ((STRONG_KEYS, 3), (WEAK_KEYS, 1)):
+        for key in keys:
+            for i, line in enumerate(lines):
+                pos = line.find(key)
+                if pos < 0:
+                    continue
+                n = first_number(line[pos + len(key):])           # 言葉の「あとに」ある最初の数字
+                if n is None and i + 1 < len(lines):
+                    n = first_number(lines[i + 1])
+                if n:
+                    add(n, w)
     for m in re.finditer(r"¥\s*(\d[\d,]*)|(\d[\d,]*)\s*円", text):   # 円マークのついた数字
-        add(m.group(1) or m.group(2))
-    return cands[:8]
+        add(m.group(1) or m.group(2), 1)
+    ranked = sorted(order, key=lambda v: (-score[v], order.index(v)))
+    return ranked[:8]
 
 
 def find_hospital(text):
+    pat = r"病院|医院|クリニック|診療所|薬局|歯科|医療センター|ファーマシー"
+    best = ""
     for line in text.splitlines():
         line = line.strip()
-        if re.search(r"病院|医院|クリニック|診療所|薬局|歯科|医療センター|ファーマシー", line) and 2 <= len(line) <= 40:
-            return line
-    return ""
+        if not re.search(pat, line):
+            continue
+        line = re.sub(r"^.*?(医療機関名|機関名)\s*[:：。.]?\s*", "", line)   # 「保険医療機関名：」などの見出しを除く
+        line = re.sub(r"[\s様]+$", "", line)
+        if 2 <= len(line) <= 40:
+            if re.search(r"病院|医院|クリニック|診療所|歯科|医療センター", line):
+                return line                    # 病院・クリニックの名前を優先
+            best = best or line
+    return best
 
 
 def guess_categories(text, hospital):
@@ -300,9 +387,10 @@ with tab1:
                 format_func=lambda x: {6: "標準（ひとかたまりの文章）", 4: "段組み・表が多い", 3: "自動", 11: "文字がばらばらにある"}[x],
             )
             binarize = st.checkbox("白黒にして読む（影や色つきの用紙のとき）")
-        ks = f"{hashlib.md5(data).hexdigest()[:10]}_{psm}_{int(binarize)}"
+            autocrop = st.checkbox("写真から領収書の部分だけを自動で切り抜く", value=True)
+        ks = f"{hashlib.md5(data).hexdigest()[:10]}_{psm}_{int(binarize)}_{int(autocrop)}"
 
-        raw = ocr_cached(data, psm, binarize)
+        raw = ocr_cached(data, psm, binarize, autocrop)
         if raw == "__NOT_FOUND__":
             st.error("Tesseract が見つかりません。packages.txt（または本体のインストール）を確認してください。")
         else:
@@ -311,7 +399,7 @@ with tab1:
             amounts = find_amounts(text)
             hospital = find_hospital(text)
             cats = guess_categories(text, hospital)
-        st.image(data, caption="アップロードした画像")
+        st.image(prepare_image(data, autocrop), caption="読み取りに使った画像（切り抜き後）")
         with st.expander("読み取った文字（読み取り精度の確認用）", expanded=True):
             st.text(text if text.strip() else "（文字を読み取れませんでした）")
         st.caption("↓ 読み取り結果から自動で入れた内容です。違っていたら直してから登録してください。")
