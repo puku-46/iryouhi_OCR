@@ -3,3 +3,5 @@ pandas
 gspread
 pytesseract
 pillow
+numpy
+opencv-python-headless
