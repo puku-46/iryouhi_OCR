@@ -83,5 +83,5 @@ def sync_month_to_kakeibo(ym, total, card_total):
             ws.update(range_name=f"A{n}", values=[row], value_input_option="RAW")
             return "更新"
 
-    ws.append_row(row, value_input_option="RAW")
+    ws.append_row(row, value_input_option="RAW", table_range="A1")
     return "追加"
