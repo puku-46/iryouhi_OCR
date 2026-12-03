@@ -319,7 +319,7 @@ def find_dates(text):
         except ValueError:
             pass
 
-    for y, m, d in re.findall(r"令和\s*(元|\d{1,2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text):
+    for y, m, d in re.findall(r"(?:令和|令|和)\s*(元|\d{1,2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text):
         add(2018 + (1 if y == "元" else int(y)), int(m), int(d))
     for y, m, d in re.findall(r"(20\d{2})\s*[年/\-.]\s*(\d{1,2})\s*[月/\-.]\s*(\d{1,2})", text):
         add(int(y), int(m), int(d))
@@ -348,7 +348,7 @@ def find_amounts(text):
 
     def first_number(s):
         for m in num.finditer(s):
-            if s[m.end(): m.end() + 1] != "点":        # 「82点」のような点数は金額ではない
+            if s[m.end(): m.end() + 1] not in ("点", "%"):   # 「82点」「10%」は金額ではない
                 return m.group(1)
         return None
 
