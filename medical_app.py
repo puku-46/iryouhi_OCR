@@ -257,6 +257,53 @@ def ocr_cached(img_bytes, psm, binarize, autocrop):
     return raw
 
 
+def vision_text(img_bytes):
+    """Google Cloud Vision（DOCUMENT_TEXT_DETECTION）で文字を読み取る。家計簿と同じサービスアカウントを使う。"""
+    import base64
+
+    import requests
+    from google.auth.transport.requests import Request
+    from google.oauth2 import service_account
+
+    info = json.loads(st.secrets["gspread"]["json_secrets"])
+    creds = service_account.Credentials.from_service_account_info(
+        info, scopes=["https://www.googleapis.com/auth/cloud-platform"]
+    )
+    creds.refresh(Request())
+    body = {"requests": [{
+        "image": {"content": base64.b64encode(img_bytes).decode()},
+        "features": [{"type": "DOCUMENT_TEXT_DETECTION"}],
+        "imageContext": {"languageHints": ["ja"]},
+    }]}
+    r = requests.post(
+        "https://vision.googleapis.com/v1/images:annotate",
+        json=body,
+        headers={"Authorization": f"Bearer {creds.token}"},
+        timeout=60,
+    )
+    data = r.json()
+    if "error" in data:                                   # HTTP全体のエラー（権限・無効など）
+        raise RuntimeError(data["error"].get("message", str(data["error"])))
+    resp = data["responses"][0]
+    if "error" in resp:
+        raise RuntimeError(resp["error"].get("message", str(resp["error"])))
+    return resp.get("fullTextAnnotation", {}).get("text", "")
+
+
+def parse_truth(text):
+    """「ファイル名,日付,金額」の行から、正解データを作る（ファイル名は拡張子と大文字小文字を無視）"""
+    truth = {}
+    for line in text.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) >= 3:
+            try:
+                key = Path(parts[0]).stem.lower()
+                truth[key] = (datetime.date.fromisoformat(parts[1]), int("".join(parts[2:])))   # 1,930 のようなカンマ入りも可
+            except ValueError:
+                pass
+    return truth
+
+
 def normalize_text(t):
     t = unicodedata.normalize("NFKC", t)
     # 日本語OCRは文字の間に空白が入りがちなので、日本語どうしの間の空白は消す
@@ -358,7 +405,7 @@ if use_sheets():
 else:
     st.caption("💾 保存先：このアプリ内のCSV（テスト用。公開環境では再起動で消えます）")
 
-tab1, tab2 = st.tabs(["📷 読み取り・登録", "📋 履歴・月合計"])
+tab1, tab2, tab3 = st.tabs(["📷 読み取り・登録", "📋 履歴・月合計", "🔬 OCR比較"])
 
 # ---------- タブ1：読み取り・登録 ----------
 with tab1:
@@ -530,3 +577,94 @@ with tab2:
         dy = df_all[df_all["年月"].str.startswith(year)]
         st.dataframe(dy.groupby("受診者")["金額"].agg(合計金額="sum", 回数="size"))
         st.caption(f"{year}年の合計: {int(dy['金額'].sum()):,} 円")
+
+
+# ---------- タブ3：OCRエンジンの比較 ----------
+with tab3:
+    st.subheader("🔬 OCRエンジンの比較")
+    st.caption(
+        "同じ写真を、Tesseract と Google Cloud Vision で読み取って、結果を並べて比べます。"
+        "Vision は、写真1枚につき1回分（毎月1,000枚までの無料枠）を使います。"
+    )
+    cmp_files = st.file_uploader(
+        "比較する写真（複数選べます）", type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True, key="cmp_files",
+    )
+    cmp_crop = st.checkbox("写真から領収書の部分だけを自動で切り抜いてから読み取る", value=True, key="cmp_crop")
+    truth_text = st.text_area(
+        "正解データ（任意）：「ファイル名,日付,金額」を1行ずつ貼り付けると、自動で採点します",
+        height=120, key="cmp_truth", placeholder="IMG_0240.jpeg,2026-07-10,1210",
+    )
+
+    if cmp_files and st.button("読み取りを実行", type="primary", key="cmp_run"):
+        results = []
+        bar = st.progress(0.0)
+        for i, f in enumerate(cmp_files):
+            data = f.getvalue()
+            img = prepare_image(data, cmp_crop).convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=90)
+            row = {"name": f.name}
+            raw = ocr_cached(data, 6, False, cmp_crop)
+            row["tess"] = "" if raw == "__NOT_FOUND__" else normalize_text(raw)
+            try:
+                row["vision"] = normalize_text(vision_text(buf.getvalue()))
+                row["vision_err"] = ""
+            except Exception as e:
+                row["vision"] = ""
+                row["vision_err"] = f"{type(e).__name__}: {e}"
+            results.append(row)
+            bar.progress((i + 1) / len(cmp_files))
+        st.session_state["cmp_results"] = results
+
+    results = st.session_state.get("cmp_results")
+    if results:
+        truth = parse_truth(truth_text)
+        today_d = datetime.date.today()
+        table, score = [], {}
+        for r in results:
+            t = truth.get(Path(r["name"]).stem.lower())
+            for eng, key in (("Tesseract", "tess"), ("Google Vision", "vision")):
+                text = r[key]
+                dates = find_dates(text)
+                amts = find_amounts(text)
+                d_top = next((d for d in dates if d <= today_d), None)
+                a_top = amts[0] if amts else None
+                row = {
+                    "ファイル": r["name"], "エンジン": eng,
+                    "日付(1位)": d_top.isoformat() if d_top else "—",
+                    "金額(1位)": f"{a_top:,}" if a_top else "—",
+                    "金額の候補": " / ".join(f"{a:,}" for a in amts[:4]) or "—",
+                    "医療機関": find_hospital(text) or "—",
+                }
+                if t:
+                    sc = score.setdefault(eng, {"n": 0, "d_top": 0, "a_top": 0, "a_in": 0})
+                    sc["n"] += 1
+                    sc["d_top"] += int(d_top == t[0])
+                    sc["a_top"] += int(a_top == t[1])
+                    sc["a_in"] += int(t[1] in amts)
+                    row["日付"] = "○" if d_top == t[0] else "×"
+                    row["金額(1位)の判定"] = "○" if a_top == t[1] else "×"
+                    row["金額が候補内"] = "○" if t[1] in amts else "×"
+                table.append(row)
+        st.dataframe(pd.DataFrame(table), hide_index=True)
+
+        if score:
+            st.markdown("**採点の結果**")
+            cols = st.columns(len(score))
+            for col, (eng, sc) in zip(cols, score.items()):
+                col.metric(eng, f"金額(1位) {sc['a_top']}/{sc['n']}", f"日付 {sc['d_top']}/{sc['n']}", delta_color="off")
+                col.caption(f"金額が候補の中に入っていた: {sc['a_in']}/{sc['n']}")
+
+        errs = [f"{r['name']}: {r['vision_err']}" for r in results if r["vision_err"]]
+        if errs:
+            st.warning("Google Vision でエラーが出ました。\n\n" + "\n\n".join(errs))
+
+        st.caption("読み取った文字そのものを見たいときは、下を開いてください（診療内容や氏名が表示されます）。")
+        for r in results:
+            with st.expander(f"読み取った文字：{r['name']}"):
+                c1, c2 = st.columns(2)
+                c1.markdown("**Tesseract**")
+                c1.text(r["tess"] or "（なし）")
+                c2.markdown("**Google Vision**")
+                c2.text(r["vision"] or "（なし）")
