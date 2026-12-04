@@ -580,17 +580,35 @@ with tab2:
 
 
 # ---------- タブ3：OCRエンジンの比較 ----------
+def _to_jpeg(img, max_side=3000):
+    """PIL画像を、読み取りに送る用のJPEG（長辺を max_side 以下に縮小）にする"""
+    img = img.convert("RGB")
+    longest = max(img.size)
+    if longest > max_side:
+        r = max_side / longest
+        img = img.resize((int(img.size[0] * r), int(img.size[1] * r)))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+CMP_ENGINES = (
+    ("Tesseract(切り抜き)", "tess"),
+    ("Vision(切り抜き)", "v_crop"),
+    ("Vision(元の写真)", "v_orig"),
+)
+
 with tab3:
     st.subheader("🔬 OCRエンジンの比較")
     st.caption(
         "同じ写真を、Tesseract と Google Cloud Vision で読み取って、結果を並べて比べます。"
-        "Vision は、写真1枚につき1回分（毎月1,000枚までの無料枠）を使います。"
+        "Vision は、「領収書だけを切り抜いた写真」と「元の写真」の2通りを試すので、"
+        "写真1枚につき2回分（毎月1,000回までの無料枠）を使います。"
     )
     cmp_files = st.file_uploader(
         "比較する写真（複数選べます）", type=["jpg", "jpeg", "png"],
         accept_multiple_files=True, key="cmp_files",
     )
-    cmp_crop = st.checkbox("写真から領収書の部分だけを自動で切り抜いてから読み取る", value=True, key="cmp_crop")
     truth_text = st.text_area(
         "正解データ（任意）：「ファイル名,日付,金額」を1行ずつ貼り付けると、自動で採点します",
         height=120, key="cmp_truth", placeholder="IMG_0240.jpeg,2026-07-10,1210",
@@ -601,18 +619,16 @@ with tab3:
         bar = st.progress(0.0)
         for i, f in enumerate(cmp_files):
             data = f.getvalue()
-            img = prepare_image(data, cmp_crop).convert("RGB")
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=90)
-            row = {"name": f.name}
-            raw = ocr_cached(data, 6, False, cmp_crop)
+            row = {"name": f.name, "err": []}
+            raw = ocr_cached(data, 6, False, True)
             row["tess"] = "" if raw == "__NOT_FOUND__" else normalize_text(raw)
-            try:
-                row["vision"] = normalize_text(vision_text(buf.getvalue()))
-                row["vision_err"] = ""
-            except Exception as e:
-                row["vision"] = ""
-                row["vision_err"] = f"{type(e).__name__}: {e}"
+            for key, crop in (("v_crop", True), ("v_orig", False)):
+                try:
+                    jpg = _to_jpeg(prepare_image(data, crop))
+                    row[key] = normalize_text(vision_text(jpg))
+                except Exception as e:
+                    row[key] = ""
+                    row["err"].append(f"{key}: {type(e).__name__}: {e}")
             results.append(row)
             bar.progress((i + 1) / len(cmp_files))
         st.session_state["cmp_results"] = results
@@ -624,14 +640,15 @@ with tab3:
         table, score = [], {}
         for r in results:
             t = truth.get(Path(r["name"]).stem.lower())
-            for eng, key in (("Tesseract", "tess"), ("Google Vision", "vision")):
-                text = r[key]
+            for eng, key in CMP_ENGINES:
+                text = r.get(key, "")
                 dates = find_dates(text)
                 amts = find_amounts(text)
                 d_top = next((d for d in dates if d <= today_d), None)
                 a_top = amts[0] if amts else None
                 row = {
                     "ファイル": r["name"], "エンジン": eng,
+                    "文字数": len(text),
                     "日付(1位)": d_top.isoformat() if d_top else "—",
                     "金額(1位)": f"{a_top:,}" if a_top else "—",
                     "金額の候補": " / ".join(f"{a:,}" for a in amts[:4]) or "—",
@@ -648,6 +665,7 @@ with tab3:
                     row["金額が候補内"] = "○" if t[1] in amts else "×"
                 table.append(row)
         st.dataframe(pd.DataFrame(table), hide_index=True)
+        st.caption("「文字数」は、読み取れた文字の量です。表の一部が丸ごと抜けたときは、この数が大きく減ります。")
 
         if score:
             st.markdown("**採点の結果**")
@@ -656,15 +674,23 @@ with tab3:
                 col.metric(eng, f"金額(1位) {sc['a_top']}/{sc['n']}", f"日付 {sc['d_top']}/{sc['n']}", delta_color="off")
                 col.caption(f"金額が候補の中に入っていた: {sc['a_in']}/{sc['n']}")
 
-        errs = [f"{r['name']}: {r['vision_err']}" for r in results if r["vision_err"]]
+        errs = [f"{r['name']}: {e}" for r in results for e in r["err"]]
         if errs:
             st.warning("Google Vision でエラーが出ました。\n\n" + "\n\n".join(errs))
 
-        st.caption("読み取った文字そのものを見たいときは、下を開いてください（診療内容や氏名が表示されます）。")
+        st.caption("読み取った文字そのものは、下の保存ボタンでテキストファイルにできます（診療内容や氏名が含まれます）。")
         for r in results:
             with st.expander(f"読み取った文字：{r['name']}"):
+                full = "\n\n".join(f"[{eng}]\n{r.get(key, '')}" for eng, key in CMP_ENGINES)
+                st.download_button(
+                    "この読み取り結果をテキストファイルで保存",
+                    data=full.encode("utf-8"),
+                    file_name=f"ocr_{Path(r['name']).stem}.txt",
+                    mime="text/plain",
+                    key=f"cmp_dl_{r['name']}",
+                )
                 c1, c2 = st.columns(2)
-                c1.markdown("**Tesseract**")
-                c1.text(r["tess"] or "（なし）")
-                c2.markdown("**Google Vision**")
-                c2.text(r["vision"] or "（なし）")
+                c1.markdown("**Vision(切り抜き)**")
+                c1.text(r.get("v_crop") or "（なし）")
+                c2.markdown("**Vision(元の写真)**")
+                c2.text(r.get("v_orig") or "（なし）")
