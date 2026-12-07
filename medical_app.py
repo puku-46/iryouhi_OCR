@@ -19,13 +19,13 @@ st.set_page_config(page_title="医療費アプリ", page_icon="🏥")
 # ==========================================
 MED_FILE = Path(__file__).parent / "iryohi.csv"      # ローカル実行用（スプレッドシート未設定のとき）
 MED_SHEET = "医療明細"
-HEADERS = ["日付", "受診者", "医療機関", "金額", "支払方法", "診療内容", "メモ", "登録日時", "区分"]
+HEADERS = ["日付", "受診者", "医療機関", "金額", "支払方法", "病名", "メモ", "登録日時", "区分"]
 KIND_OPTIONS = ["診療", "調剤"]
 
 # 処方（薬1つにつき1行）を入れる、別のシート
 RX_FILE = Path(__file__).parent / "shohou.csv"
 RX_SHEET = "処方"
-RX_HEADERS = ["日付", "受診者", "薬名", "種別", "数量", "日数", "用法", "処方元", "登録日時"]
+RX_HEADERS = ["日付", "受診者", "薬名", "種別", "数量", "日数", "用法", "処方元", "登録日時", "病名"]
 RX_KINDS = ["内服", "外用", "頓服", "注射", "その他"]
 PAY_METHODS = ["現金", "カード", "QR"]
 QR_AS_CARD = False      # QR決済の支払い元がクレジットカードなら True（カード利用額に含める）
@@ -594,23 +594,31 @@ with tab1:
     if len(amounts) > 1:
         st.caption("他の金額の候補： " + " / ".join(f"{a:,}円" for a in amounts[1:]))
     pay = st.radio("支払方法", PAY_METHODS, horizontal=True, key=f"pay_{ks}")
-    cats_sel = st.multiselect(
-        "診療内容", CAT_OPTIONS, default=["投薬・調剤"] if kind_sel == "調剤" else [], key=f"c_{ks}",
-    )
+    # 病名・受診の理由：領収証には書かれていないので、自分で入力する（過去に入れたものから選べる）
+    past_conds = set()
+    for v in df_med["病名"]:
+        past_conds.update(x.strip() for x in re.split(r"[、,・]", v) if x.strip())
+    for v in load_rx()["病名"]:
+        past_conds.update(x.strip() for x in re.split(r"[、,・]", v) if x.strip())
+    cond_pick = st.multiselect("病名・受診の理由（過去に入力したものから選べます）", sorted(past_conds), key=f"cp_{ks}")
+    cond_new = st.text_input("病名・受診の理由（新しいものはこちらに入力。複数あるときは「、」で区切る）", key=f"cn_{ks}")
+    conds = list(dict.fromkeys(cond_pick + [x.strip() for x in re.split(r"[、,]", cond_new) if x.strip()]))
     memo = st.text_input("症状・体調などのメモ（任意）", key=f"m_{ks}")
 
     rx_df = None
     if kind_sel == "調剤":
         st.markdown("**💊 処方された薬**（読み取り結果です。薬の名前や量は、原本と見比べて、必ず確認してください）")
-        cols = ["薬名", "種別", "数量", "日数", "用法"]
+        cols = ["薬名", "種別", "数量", "日数", "用法", "病名"]
         base = pd.DataFrame(drugs, columns=cols)
         base["日数"] = pd.to_numeric(base["日数"], errors="coerce").fillna(0).astype(int)
+        base["病名"] = conds[0] if len(conds) == 1 else ""
         rx_df = st.data_editor(
             base,
             num_rows="dynamic",
             column_config={
                 "種別": st.column_config.SelectboxColumn(options=RX_KINDS),
                 "日数": st.column_config.NumberColumn(min_value=0, step=1, format="%d"),
+                "病名": st.column_config.SelectboxColumn(options=conds) if conds else st.column_config.TextColumn(),
             },
             hide_index=True,
             key=f"rx_{ks}",
@@ -639,7 +647,7 @@ with tab1:
                 "医療機関": hosp.strip(),
                 "金額": int(amt),
                 "支払方法": pay,
-                "診療内容": "・".join(cats_sel),
+                "病名": "、".join(conds),
                 "メモ": memo.strip(),
                 "登録日時": now,
                 "区分": kind_sel,
@@ -661,6 +669,7 @@ with tab1:
                         "用法": "" if pd.isna(r.get("用法")) else str(r.get("用法")).strip(),
                         "処方元": hosp.strip(),
                         "登録日時": now,
+                        "病名": "" if pd.isna(r.get("病名")) else str(r.get("病名")).strip(),
                     })
                 if recs:
                     append_rx(recs)
@@ -766,7 +775,7 @@ with tab2:
         if cur.empty:
             st.caption("該当する薬はありません（日数が入っている内服薬だけが対象です）。")
         else:
-            show = cur[["薬名", "数量", "日数", "用法", "日付", "終了予定"]].copy()
+            show = cur[["薬名", "数量", "日数", "用法", "病名", "日付", "終了予定"]].copy()
             show["日付"] = show["日付"].dt.strftime("%Y-%m-%d")
             show["終了予定"] = show["終了予定"].dt.strftime("%Y-%m-%d")
             st.dataframe(show, hide_index=True)
@@ -775,10 +784,32 @@ with tab2:
         pick = st.selectbox("薬を選ぶ", ["（すべて）"] + sorted({n for n in rv["薬名"] if n}), key="rx_pick")
         hist = rv if pick == "（すべて）" else rv[rv["薬名"] == pick]
         hist = hist.sort_values("日付", ascending=False)
-        show = hist[["日付", "受診者", "薬名", "数量", "日数", "用法", "処方元"]].copy()
+        show = hist[["日付", "受診者", "薬名", "数量", "日数", "用法", "病名", "処方元"]].copy()
         show["日付"] = show["日付"].dt.strftime("%Y-%m-%d")
         st.dataframe(show, hide_index=True)
         st.caption("※ 薬の名前や量は、読み取りの誤りがありえます。原本（調剤明細書・お薬手帳）を正としてください。")
+
+        st.markdown("**病名ごとの記録**（その病名での受診と、処方された薬）")
+        conds_all = set()
+        for v in list(df_all["病名"]) + list(rx["病名"]):
+            conds_all.update(x.strip() for x in re.split(r"[、,・]", v) if x.strip())
+        if not conds_all:
+            st.caption("病名が入力された記録がまだありません。登録のときに「病名・受診の理由」を入れると、ここにまとまります。")
+        else:
+            cpick = st.selectbox("病名を選ぶ", sorted(conds_all), key="cond_pick_hist")
+            has = lambda v: cpick in [x.strip() for x in re.split(r"[、,・]", v)]
+            visits = df_all[df_all["病名"].apply(has)].sort_values("日付", ascending=False)
+            if who != "すべて":
+                visits = visits[visits["受診者"] == who]
+            v_show = visits[["日付", "受診者", "区分", "医療機関", "メモ"]].copy()
+            v_show["日付"] = v_show["日付"].dt.strftime("%Y-%m-%d")
+            st.caption("受診・調剤の記録")
+            st.dataframe(v_show, hide_index=True)
+            drugs_c = rv[rv["病名"].apply(has)].sort_values("日付", ascending=False)
+            d_show = drugs_c[["日付", "薬名", "数量", "日数", "用法"]].copy()
+            d_show["日付"] = d_show["日付"].dt.strftime("%Y-%m-%d")
+            st.caption("この病名で処方された薬")
+            st.dataframe(d_show, hide_index=True)
 
         with st.expander("処方の記録を修正・削除する"):
             edit_view = rx.copy()
