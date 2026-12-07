@@ -19,7 +19,14 @@ st.set_page_config(page_title="医療費アプリ", page_icon="🏥")
 # ==========================================
 MED_FILE = Path(__file__).parent / "iryohi.csv"      # ローカル実行用（スプレッドシート未設定のとき）
 MED_SHEET = "医療明細"
-HEADERS = ["日付", "受診者", "医療機関", "金額", "支払方法", "診療内容", "メモ", "登録日時"]
+HEADERS = ["日付", "受診者", "医療機関", "金額", "支払方法", "診療内容", "メモ", "登録日時", "区分"]
+KIND_OPTIONS = ["診療", "調剤"]
+
+# 処方（薬1つにつき1行）を入れる、別のシート
+RX_FILE = Path(__file__).parent / "shohou.csv"
+RX_SHEET = "処方"
+RX_HEADERS = ["日付", "受診者", "薬名", "種別", "数量", "日数", "用法", "処方元", "登録日時"]
+RX_KINDS = ["内服", "外用", "頓服", "注射", "その他"]
 PAY_METHODS = ["現金", "カード", "QR"]
 QR_AS_CARD = False      # QR決済の支払い元がクレジットカードなら True（カード利用額に含める）
 CAT_OPTIONS = ["診察", "検査", "処置・手術", "投薬・調剤", "歯科", "入院", "その他"]
@@ -81,22 +88,31 @@ def use_sheets():
 
 
 @st.cache_resource
-def get_ws():
+def get_sheet(name, headers):
     import gspread
 
     creds = json.loads(st.secrets["gspread"]["json_secrets"])
     gc = gspread.service_account_from_dict(creds)
     sh = gc.open_by_key(st.secrets["MEDICAL_SPREADSHEET_ID"])
     try:
-        ws = sh.worksheet(MED_SHEET)
+        ws = sh.worksheet(name)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=MED_SHEET, rows=1000, cols=10)
+        ws = sh.add_worksheet(title=name, rows=1000, cols=max(10, len(headers)))
     vals = ws.get_all_values()
     if not vals:
-        ws.update(range_name="A1", values=[list(HEADERS)])
-    elif [str(h).strip() for h in vals[0][: len(HEADERS)]] != list(HEADERS):
-        ws.insert_row(list(HEADERS), 1)          # 見出し行が無ければ、先頭に挿入する
+        ws.update(range_name="A1", values=[list(headers)])
+    else:
+        first = [str(h).strip() for h in vals[0]]
+        if first[: len(headers)] != list(headers):
+            if first and first[0] == headers[0]:
+                ws.update(range_name="A1", values=[list(headers)])     # 古い形式の見出し：新しい列を足す
+            else:
+                ws.insert_row(list(headers), 1)                         # 見出し行が無い：先頭に挿入
     return ws
+
+
+def get_ws():
+    return get_sheet(MED_SHEET, tuple(HEADERS))
 
 
 def normalize(df):
@@ -151,6 +167,62 @@ def append_row(record):
         df["日付"] = df["日付"].dt.strftime("%Y-%m-%d")
         df = pd.concat([df, pd.DataFrame([record])], ignore_index=True)
         write_all(normalize(df))
+
+
+def normalize_rx(df):
+    df = df.loc[:, ~df.columns.duplicated()]
+    df = df.reindex(columns=RX_HEADERS).copy()
+    df["日付"] = pd.to_datetime(df["日付"], errors="coerce")
+    df = df.dropna(subset=["日付"])
+    df["日数"] = pd.to_numeric(df["日数"], errors="coerce").fillna(0).astype(int)
+    for c in RX_HEADERS:
+        if c not in ("日付", "日数"):
+            df[c] = df[c].fillna("").astype(str)
+    return df.reset_index(drop=True)
+
+
+def read_rx_fresh():
+    if use_sheets():
+        vals = get_sheet(RX_SHEET, tuple(RX_HEADERS)).get_all_values()
+        if len(vals) < 2:
+            return normalize_rx(pd.DataFrame(columns=RX_HEADERS))
+        header = [str(h).strip() for h in vals[0]]
+        body = [(list(r) + [""] * len(header))[: len(header)] for r in vals[1:]]
+        return normalize_rx(pd.DataFrame(body, columns=header))
+    if not RX_FILE.exists():
+        return normalize_rx(pd.DataFrame(columns=RX_HEADERS))
+    return normalize_rx(pd.read_csv(RX_FILE, encoding="utf_8_sig", dtype=str, keep_default_na=False))
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def load_rx():
+    return read_rx_fresh()
+
+
+def write_rx_all(df):
+    out = df.reindex(columns=RX_HEADERS).copy()
+    out["日付"] = pd.to_datetime(out["日付"]).dt.strftime("%Y-%m-%d")
+    if use_sheets():
+        ws = get_sheet(RX_SHEET, tuple(RX_HEADERS))
+        ws.clear()
+        o = out.astype(object).where(out.notna(), "")
+        ws.update(range_name="A1", values=[list(RX_HEADERS)] + o.values.tolist())
+    else:
+        out.to_csv(RX_FILE, index=False, encoding="utf_8_sig")
+    st.cache_data.clear()
+
+
+def append_rx(records):
+    if use_sheets():
+        get_sheet(RX_SHEET, tuple(RX_HEADERS)).append_rows(
+            [[r[c] for c in RX_HEADERS] for r in records], value_input_option="RAW", table_range="A1"
+        )
+        st.cache_data.clear()
+    else:
+        df = read_rx_fresh()
+        df["日付"] = df["日付"].dt.strftime("%Y-%m-%d")
+        df = pd.concat([df, pd.DataFrame(records)], ignore_index=True)
+        write_rx_all(normalize_rx(df))
 
 
 def sync_kakeibo(ym):
@@ -304,6 +376,30 @@ def parse_truth(text):
     return truth
 
 
+def _to_jpeg(img, max_side=3000):
+    """PIL画像を、読み取りに送る用のJPEG（長辺を max_side 以下に縮小）にする"""
+    img = img.convert("RGB")
+    longest = max(img.size)
+    if longest > max_side:
+        r = max_side / longest
+        img = img.resize((int(img.size[0] * r), int(img.size[1] * r)))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+@st.cache_data(ttl=600, show_spinner="読み取り中…")
+def read_text_cached(img_bytes):
+    """Google Vision（元の写真）で読み取る。使えないときは Tesseract に切り替える。（文字, エンジン名）を返す。"""
+    try:
+        jpg = _to_jpeg(prepare_image(img_bytes, False))
+        return normalize_text(vision_text(jpg)), "Google Vision"
+    except Exception as e:
+        raw = ocr_cached(img_bytes, 6, False, True)
+        text = "" if raw == "__NOT_FOUND__" else normalize_text(raw)
+        return text, f"Tesseract（Visionが使えませんでした：{type(e).__name__}）"
+
+
 def normalize_text(t):
     t = unicodedata.normalize("NFKC", t)
     # 日本語OCRは文字の間に空白が入りがちなので、日本語どうしの間の空白は消す
@@ -385,6 +481,43 @@ def find_hospital(text):
     return best
 
 
+def guess_kind(text):
+    """調剤（薬局）の書類か、診療（医療機関）の書類かを推測する"""
+    return "調剤" if re.search(r"調剤明細書|調剤済|調剤基本料|薬剤料|薬学管理料|薬局", text) else "診療"
+
+
+RX_UNIT = r"(?:T|錠|カプセル|C|包|瓶|本|g|mL|ml|枚|個|P|袋|セット|管|ボトル|キット|V|A)"
+
+
+def find_drugs(text):
+    """調剤明細書の「調剤」欄から、薬の名前・数量・日数・用法を拾い出す"""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    start = 0
+    for i, l in enumerate(lines):
+        if l == "調剤":                      # 明細表の区分欄の「調剤」。最後のものを起点にする
+            start = i + 1
+    head = re.compile(r"^[1-9]\s*(内服|外用|頓服|注射|内用)\s*(\S.*)$")
+    drugs, cur = [], None
+    for l in lines[start:]:
+        if l.startswith("合計"):
+            break
+        m = head.match(l)
+        if m and not re.match(r"(薬剤調製料|薬剤料|調剤)", m.group(2)):
+            kind = "内服" if m.group(1) == "内用" else m.group(1)
+            cur = {"薬名": m.group(2).strip(), "種別": kind, "数量": "", "日数": 0, "用法": ""}
+            drugs.append(cur)
+            continue
+        if cur is None:
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?\s*" + RX_UNIT, l):
+            cur["数量"] = l
+        elif re.fullmatch(r"\d+日(?:分)?", l):
+            cur["日数"] = int(re.match(r"\d+", l).group())
+        else:
+            cur["用法"] = (cur["用法"] + " " + l).strip()
+    return drugs
+
+
 def guess_categories(text, hospital):
     cats = [c for c, kw in CAT_KEYWORDS.items() if re.search(kw, text)]
     if "薬局" in hospital and "投薬・調剤" not in cats:
@@ -418,51 +551,42 @@ with tab1:
     ver = st.session_state.get("uploader_ver", 0)
 
     up = st.file_uploader(
-        "領収書・明細書の写真（スマホでは「写真を撮る」も選べます）",
+        "領収書・明細書の写真（スマホでは「写真を撮る」も選べます）。調剤明細書も一緒に撮ると、薬の名前も読み取ります。",
         type=["jpg", "jpeg", "png"],
         key=f"uploader_{ver}",
     )
 
-    text, dates, amounts, hospital, cats = "", [], [], "", []
+    text, dates, amounts, hospital = "", [], [], ""
+    kind, drugs = "診療", []
     ks = "manual"
     if up is not None:
         data = up.getvalue()
-        with st.expander("読み取り設定（うまく読めないときに変えてみてください）"):
-            psm = st.selectbox(
-                "読み取りモード",
-                [6, 4, 3, 11],
-                format_func=lambda x: {6: "標準（ひとかたまりの文章）", 4: "段組み・表が多い", 3: "自動", 11: "文字がばらばらにある"}[x],
-            )
-            binarize = st.checkbox("白黒にして読む（影や色つきの用紙のとき）")
-            autocrop = st.checkbox("写真から領収書の部分だけを自動で切り抜く", value=True)
-        ks = f"{hashlib.md5(data).hexdigest()[:10]}_{psm}_{int(binarize)}_{int(autocrop)}"
-
-        raw = ocr_cached(data, psm, binarize, autocrop)
-        if raw == "__NOT_FOUND__":
-            st.error("Tesseract が見つかりません。packages.txt（または本体のインストール）を確認してください。")
-        else:
-            text = normalize_text(raw)
+        ks = hashlib.md5(data).hexdigest()[:10]
+        text, engine = read_text_cached(data)
+        if text.strip():
             dates = find_dates(text)
             amounts = find_amounts(text)
             hospital = find_hospital(text)
-            cats = guess_categories(text, hospital)
-        st.image(prepare_image(data, autocrop), caption="読み取りに使った画像（切り抜き後）")
-        with st.expander("読み取った文字（読み取り精度の確認用）", expanded=True):
+            kind = guess_kind(text)
+            drugs = find_drugs(text) if kind == "調剤" else []
+        st.image(prepare_image(data, False), caption=f"アップロードした写真（読み取りエンジン：{engine}）")
+        with st.expander("読み取った文字（確認用）"):
             st.text(text if text.strip() else "（文字を読み取れませんでした）")
-        st.caption("↓ 読み取り結果から自動で入れた内容です。違っていたら直してから登録してください。")
+        st.caption("↓ 読み取り結果から自動で入れた内容です。写真と見比べて、違っていたら直してから登録してください。")
     else:
         st.info("写真を選ぶと自動で読み取ります。写真なしで、下の欄に手入力もできます。")
 
     default_date = next((d for d in dates if d <= today), today)
     past_people = sorted({p for p in df_med["受診者"] if p})
 
-    d_in = st.date_input("診療日", default_date, key=f"d_{ks}")
+    d_in = st.date_input("診療日・調剤日", default_date, key=f"d_{ks}")
     pc1, pc2 = st.columns(2)
     with pc1:
         picked_person = st.selectbox("受診者", [""] + past_people, key=f"pp_{ks}")
     with pc2:
         new_person = st.text_input("受診者（新しい人はこちらに入力）", key=f"np_{ks}")
-    hosp = st.text_input("医療機関", value=hospital, key=f"h_{ks}")
+    kind_sel = st.radio("区分", KIND_OPTIONS, index=KIND_OPTIONS.index(kind), horizontal=True, key=f"k_{ks}")
+    hosp = st.text_input("医療機関（受診先・処方元）", value=hospital, key=f"h_{ks}")
     amt = st.number_input(
         "窓口で支払った金額（円）", min_value=0, step=10,
         value=int(amounts[0]) if amounts else 0, key=f"a_{ks}",
@@ -470,8 +594,29 @@ with tab1:
     if len(amounts) > 1:
         st.caption("他の金額の候補： " + " / ".join(f"{a:,}円" for a in amounts[1:]))
     pay = st.radio("支払方法", PAY_METHODS, horizontal=True, key=f"pay_{ks}")
-    cats_sel = st.multiselect("診療内容", CAT_OPTIONS, default=cats, key=f"c_{ks}")
-    memo = st.text_input("メモ（任意）", key=f"m_{ks}")
+    cats_sel = st.multiselect(
+        "診療内容", CAT_OPTIONS, default=["投薬・調剤"] if kind_sel == "調剤" else [], key=f"c_{ks}",
+    )
+    memo = st.text_input("症状・体調などのメモ（任意）", key=f"m_{ks}")
+
+    rx_df = None
+    if kind_sel == "調剤":
+        st.markdown("**💊 処方された薬**（読み取り結果です。薬の名前や量は、原本と見比べて、必ず確認してください）")
+        cols = ["薬名", "種別", "数量", "日数", "用法"]
+        base = pd.DataFrame(drugs, columns=cols)
+        base["日数"] = pd.to_numeric(base["日数"], errors="coerce").fillna(0).astype(int)
+        rx_df = st.data_editor(
+            base,
+            num_rows="dynamic",
+            column_config={
+                "種別": st.column_config.SelectboxColumn(options=RX_KINDS),
+                "日数": st.column_config.NumberColumn(min_value=0, step=1, format="%d"),
+            },
+            hide_index=True,
+            key=f"rx_{ks}",
+        )
+        if not drugs:
+            st.caption("薬の名前が読み取れませんでした。調剤明細書の写真も撮るか、上の表に直接入力してください（行は表の下の＋で増やせます）。")
 
     if st.button("登録する", type="primary", key=f"save_{ks}"):
         person = new_person.strip() or picked_person
@@ -487,6 +632,7 @@ with tab1:
                     & (df_med["金額"] == int(amt))
                 ).any()
             )
+            now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             append_row({
                 "日付": d_in.strftime("%Y-%m-%d"),
                 "受診者": person,
@@ -495,11 +641,35 @@ with tab1:
                 "支払方法": pay,
                 "診療内容": "・".join(cats_sel),
                 "メモ": memo.strip(),
-                "登録日時": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "登録日時": now,
+                "区分": kind_sel,
             })
+            n_rx = 0
+            if kind_sel == "調剤" and rx_df is not None:
+                recs = []
+                for _, r in rx_df.iterrows():
+                    name = "" if pd.isna(r.get("薬名")) else str(r.get("薬名")).strip()
+                    if not name:
+                        continue
+                    recs.append({
+                        "日付": d_in.strftime("%Y-%m-%d"),
+                        "受診者": person,
+                        "薬名": name,
+                        "種別": "" if pd.isna(r.get("種別")) else str(r.get("種別")),
+                        "数量": "" if pd.isna(r.get("数量")) else str(r.get("数量")).strip(),
+                        "日数": 0 if pd.isna(r.get("日数")) else int(r.get("日数")),
+                        "用法": "" if pd.isna(r.get("用法")) else str(r.get("用法")).strip(),
+                        "処方元": hosp.strip(),
+                        "登録日時": now,
+                    })
+                if recs:
+                    append_rx(recs)
+                    n_rx = len(recs)
             ym = d_in.strftime("%Y-%m")
             result, err = sync_kakeibo(ym)
             msg = "登録しました。"
+            if n_rx:
+                msg += f"処方の薬 {n_rx} 件も記録しました。"
             if result:
                 msg += f"家計簿の{ym}の医療費を{result}しました。"
             if err:
@@ -579,19 +749,59 @@ with tab2:
         st.caption(f"{year}年の合計: {int(dy['金額'].sum()):,} 円")
 
 
+    st.divider()
+    st.subheader("💊 処方・投薬の履歴")
+    rx = load_rx()
+    if rx.empty:
+        st.info("まだ処方の記録がありません。調剤明細書を撮影して登録すると、ここに履歴が表示されます。")
+    else:
+        who = st.selectbox("受診者", ["すべて"] + sorted({p for p in rx["受診者"] if p}), key="rx_who")
+        rv = rx if who == "すべて" else rx[rx["受診者"] == who]
+        rv = rv.copy()
+        rv["終了予定"] = rv["日付"] + pd.to_timedelta(rv["日数"], unit="D")
+        now_ts = pd.Timestamp(datetime.date.today())
+
+        st.markdown("**いま服用中と思われる薬**（処方日＋日数が、今日以降のもの）")
+        cur = rv[(rv["日数"] > 0) & (rv["終了予定"] >= now_ts)].sort_values("終了予定")
+        if cur.empty:
+            st.caption("該当する薬はありません（日数が入っている内服薬だけが対象です）。")
+        else:
+            show = cur[["薬名", "数量", "日数", "用法", "日付", "終了予定"]].copy()
+            show["日付"] = show["日付"].dt.strftime("%Y-%m-%d")
+            show["終了予定"] = show["終了予定"].dt.strftime("%Y-%m-%d")
+            st.dataframe(show, hide_index=True)
+
+        st.markdown("**薬ごとの処方履歴**")
+        pick = st.selectbox("薬を選ぶ", ["（すべて）"] + sorted({n for n in rv["薬名"] if n}), key="rx_pick")
+        hist = rv if pick == "（すべて）" else rv[rv["薬名"] == pick]
+        hist = hist.sort_values("日付", ascending=False)
+        show = hist[["日付", "受診者", "薬名", "数量", "日数", "用法", "処方元"]].copy()
+        show["日付"] = show["日付"].dt.strftime("%Y-%m-%d")
+        st.dataframe(show, hide_index=True)
+        st.caption("※ 薬の名前や量は、読み取りの誤りがありえます。原本（調剤明細書・お薬手帳）を正としてください。")
+
+        with st.expander("処方の記録を修正・削除する"):
+            edit_view = rx.copy()
+            edit_view["日付"] = edit_view["日付"].dt.strftime("%Y-%m-%d")
+            edit_view.insert(0, "削除", False)
+            rver = st.session_state.get("rx_editor_ver", 0)
+            edited_rx = st.data_editor(
+                edit_view,
+                num_rows="fixed",
+                column_config={
+                    "種別": st.column_config.SelectboxColumn(options=RX_KINDS),
+                    "登録日時": st.column_config.TextColumn(disabled=True),
+                },
+                key=f"rx_editor_{rver}",
+            )
+            if st.button("処方の変更を保存する", key="rx_save"):
+                keep_rx = normalize_rx(edited_rx[~edited_rx["削除"].fillna(False).astype(bool)].drop(columns="削除"))
+                write_rx_all(keep_rx)
+                st.session_state["rx_editor_ver"] = rver + 1
+                st.session_state["flash_hist"] = "処方の記録を更新しました。"
+                st.rerun()
+
 # ---------- タブ3：OCRエンジンの比較 ----------
-def _to_jpeg(img, max_side=3000):
-    """PIL画像を、読み取りに送る用のJPEG（長辺を max_side 以下に縮小）にする"""
-    img = img.convert("RGB")
-    longest = max(img.size)
-    if longest > max_side:
-        r = max_side / longest
-        img = img.resize((int(img.size[0] * r), int(img.size[1] * r)))
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=90)
-    return buf.getvalue()
-
-
 CMP_ENGINES = (
     ("Tesseract(切り抜き)", "tess"),
     ("Vision(切り抜き)", "v_crop"),
