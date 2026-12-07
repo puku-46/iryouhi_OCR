@@ -10,7 +10,10 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+import ocr_core
 from kakeibo_sync import monthly_totals, sync_month_to_kakeibo
+from ocr_core import find_dates, normalize_text, prepare_image
+from ocr_core import to_jpeg as _to_jpeg
 
 st.set_page_config(page_title="医療費アプリ", page_icon="🏥")
 
@@ -242,124 +245,53 @@ def sync_kakeibo(ym):
 # ==========================================
 # OCR（Tesseract）
 # ==========================================
-def crop_document(bgr):
-    """写真から、領収書（明るくて色のうすい紙）の部分だけを切り出して、まっすぐに補正する。見つからなければ元の画像を返す。"""
-    import cv2
-    import numpy as np
-
-    h, w = bgr.shape[:2]
-    scale = 800 / max(h, w)
-    small = cv2.resize(bgr, (int(w * scale), int(h * scale)))
-    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-    sat = cv2.GaussianBlur(hsv[:, :, 1], (9, 9), 0)
-    val = cv2.GaussianBlur(hsv[:, :, 2], (9, 9), 0)
-    mask = ((sat < 14) & (val > 170)).astype(np.uint8) * 255      # 紙＝色がうすくて明るい
-    k = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not cnts:
-        return bgr
-    c = max(cnts, key=cv2.contourArea)
-    if cv2.contourArea(c) < 0.12 * small.shape[0] * small.shape[1]:
-        return bgr
-    box = cv2.boxPoints(cv2.minAreaRect(c)) / scale
-    s_ = box.sum(axis=1)
-    d_ = np.diff(box, axis=1).ravel()
-    pts = np.array(
-        [box[np.argmin(s_)], box[np.argmin(d_)], box[np.argmax(s_)], box[np.argmax(d_)]],
-        dtype="float32",
-    )
-    wd = int(max(np.linalg.norm(pts[0] - pts[1]), np.linalg.norm(pts[3] - pts[2])))
-    ht = int(max(np.linalg.norm(pts[0] - pts[3]), np.linalg.norm(pts[1] - pts[2])))
-    if wd < 300 or ht < 300:
-        return bgr
-    dst = np.array([[0, 0], [wd - 1, 0], [wd - 1, ht - 1], [0, ht - 1]], dtype="float32")
-    return cv2.warpPerspective(bgr, cv2.getPerspectiveTransform(pts, dst), (wd, ht))
 
 
-def prepare_image(img_bytes, autocrop=True):
-    """アップロードされた写真を、読み取り用のPIL画像にする（任意で領収書だけを切り抜く）"""
-    from PIL import Image, ImageOps
 
-    if autocrop:
-        try:
-            import cv2
-            import numpy as np
 
-            arr = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
-            if arr is not None:
-                arr = crop_document(arr)
-                return Image.fromarray(cv2.cvtColor(arr, cv2.COLOR_BGR2RGB))
-        except Exception:
-            pass                                  # 切り抜きに失敗したら、元の写真をそのまま使う
-    return ImageOps.exif_transpose(Image.open(io.BytesIO(img_bytes)))
+
+
+
+
+# ==========================================
+# OCR（共通部品 ocr_core.py を、このアプリのSecretsとキャッシュにつなぐ）
+# ==========================================
+def _creds_info():
+    """Secretsのサービスアカウント（家計簿と同じもの）。無ければ None。"""
+    try:
+        return json.loads(st.secrets["gspread"]["json_secrets"])
+    except Exception:
+        return None
+
+
+def _tesseract_cmd():
+    try:
+        return st.secrets.get("TESSERACT_CMD")
+    except Exception:
+        return None
+
+
+def vision_text(img_bytes):
+    """Google Cloud Vision で読み取る（失敗したら例外）"""
+    info = _creds_info()
+    if info is None:
+        raise RuntimeError("Secrets に Google の認証情報がありません")
+    return ocr_core.vision_text(img_bytes, info)
 
 
 @st.cache_data(ttl=600, show_spinner="読み取り中…")
 def ocr_cached(img_bytes, psm, binarize, autocrop):
-    import pytesseract
-    from PIL import ImageOps
-
+    """Tesseract の読み取り結果（そのまま）。Tesseract が無いときは "__NOT_FOUND__"。"""
     try:
-        cmd = st.secrets.get("TESSERACT_CMD")
-        if cmd:
-            pytesseract.pytesseract.tesseract_cmd = cmd
-    except Exception:
-        pass
-
-    img = prepare_image(img_bytes, autocrop).convert("L")
-    w, h = img.size
-    longest = max(w, h)
-    if longest > 2600:                      # 大きすぎる写真は縮小（速度のため）
-        r = 2600 / longest
-        img = img.resize((int(w * r), int(h * r)))
-    elif longest < 1600:                    # 小さい画像は拡大
-        r = 2000 / longest
-        img = img.resize((int(w * r), int(h * r)))
-    img = ImageOps.autocontrast(img)
-    if binarize:
-        mean = sum(img.resize((64, 64)).getdata()) / (64 * 64)
-        t = mean * 0.85
-        img = img.point(lambda p: 255 if p > t else 0)
-    try:
-        raw = pytesseract.image_to_string(img, lang="jpn+eng", config=f"--psm {psm}")
-    except pytesseract.TesseractNotFoundError:
+        return ocr_core.tesseract_text(img_bytes, psm, binarize, autocrop, _tesseract_cmd())
+    except RuntimeError:
         return "__NOT_FOUND__"
-    return raw
 
 
-def vision_text(img_bytes):
-    """Google Cloud Vision（DOCUMENT_TEXT_DETECTION）で文字を読み取る。家計簿と同じサービスアカウントを使う。"""
-    import base64
-
-    import requests
-    from google.auth.transport.requests import Request
-    from google.oauth2 import service_account
-
-    info = json.loads(st.secrets["gspread"]["json_secrets"])
-    creds = service_account.Credentials.from_service_account_info(
-        info, scopes=["https://www.googleapis.com/auth/cloud-platform"]
-    )
-    creds.refresh(Request())
-    body = {"requests": [{
-        "image": {"content": base64.b64encode(img_bytes).decode()},
-        "features": [{"type": "DOCUMENT_TEXT_DETECTION"}],
-        "imageContext": {"languageHints": ["ja"]},
-    }]}
-    r = requests.post(
-        "https://vision.googleapis.com/v1/images:annotate",
-        json=body,
-        headers={"Authorization": f"Bearer {creds.token}"},
-        timeout=60,
-    )
-    data = r.json()
-    if "error" in data:                                   # HTTP全体のエラー（権限・無効など）
-        raise RuntimeError(data["error"].get("message", str(data["error"])))
-    resp = data["responses"][0]
-    if "error" in resp:
-        raise RuntimeError(resp["error"].get("message", str(resp["error"])))
-    return resp.get("fullTextAnnotation", {}).get("text", "")
+@st.cache_data(ttl=600, show_spinner="読み取り中…")
+def read_text_cached(img_bytes):
+    """Vision（元の写真）で読み取る。使えないときは Tesseract に切り替える。（文字, エンジン名）"""
+    return ocr_core.read_text(img_bytes, _creds_info(), _tesseract_cmd())
 
 
 def parse_truth(text):
@@ -376,52 +308,43 @@ def parse_truth(text):
     return truth
 
 
-def _to_jpeg(img, max_side=3000):
-    """PIL画像を、読み取りに送る用のJPEG（長辺を max_side 以下に縮小）にする"""
-    img = img.convert("RGB")
-    longest = max(img.size)
-    if longest > max_side:
-        r = max_side / longest
-        img = img.resize((int(img.size[0] * r), int(img.size[1] * r)))
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=90)
-    return buf.getvalue()
 
 
-@st.cache_data(ttl=600, show_spinner="読み取り中…")
-def read_text_cached(img_bytes):
-    """Google Vision（元の写真）で読み取る。使えないときは Tesseract に切り替える。（文字, エンジン名）を返す。"""
+
+
+def table_with_detail(full, cols, key):
+    """表を表示し、行をクリックすると、その行の全項目（長い文章も省略せずに）を下に出す"""
+    show = full[cols].copy()
+    for c in show.columns:
+        if pd.api.types.is_datetime64_any_dtype(show[c]):
+            show[c] = show[c].dt.strftime("%Y-%m-%d")
     try:
-        jpg = _to_jpeg(prepare_image(img_bytes, False))
-        return normalize_text(vision_text(jpg)), "Google Vision"
-    except Exception as e:
-        raw = ocr_cached(img_bytes, 6, False, True)
-        text = "" if raw == "__NOT_FOUND__" else normalize_text(raw)
-        return text, f"Tesseract（Visionが使えませんでした：{type(e).__name__}）"
+        ev = st.dataframe(show, hide_index=True, on_select="rerun", selection_mode="single-row", key=key)
+        rows = list(ev.selection.rows) if ev is not None else []
+    except TypeError:                                   # 行の選択に対応していない古い版のとき
+        st.dataframe(show, hide_index=True)
+        rows = []
+    if rows and rows[0] < len(full):
+        r = full.iloc[rows[0]]
+        lines = []
+        for c in full.columns:
+            if c in ("登録日時", "年月"):
+                continue
+            v = r[c]
+            if isinstance(v, pd.Timestamp):
+                v = v.strftime("%Y-%m-%d")
+            if str(v).strip() in ("", "0") and c == "日数":
+                continue
+            if str(v).strip() == "":
+                continue
+            lines.append(f"- **{c}**：{v}")
+        st.info("選んだ記録の詳細\n\n" + "\n".join(lines))
+    else:
+        st.caption("表の行をクリックすると、詳しい内容が下に表示されます。")
 
 
-def normalize_text(t):
-    t = unicodedata.normalize("NFKC", t)
-    # 日本語OCRは文字の間に空白が入りがちなので、日本語どうしの間の空白は消す
-    return re.sub(r"(?<=[^\x00-\x7f])[ \t]+(?=[^\x00-\x7f])", "", t)
 
 
-def find_dates(text):
-    found = []
-
-    def add(y, m, d):
-        try:
-            found.append(datetime.date(y, m, d))
-        except ValueError:
-            pass
-
-    for y, m, d in re.findall(r"(?:令和|令|和)\s*(元|\d{1,2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text):
-        add(2018 + (1 if y == "元" else int(y)), int(m), int(d))
-    for y, m, d in re.findall(r"(20\d{2})\s*[年/\-.]\s*(\d{1,2})\s*[月/\-.]\s*(\d{1,2})", text):
-        add(int(y), int(m), int(d))
-    for y, m, d in re.findall(r"\bR\s*(\d{1,2})\s*[./]\s*(\d{1,2})\s*[./]\s*(\d{1,2})", text):
-        add(2018 + int(y), int(m), int(d))
-    return found
 
 
 # 金額の近くにある言葉（強い＝3点、弱い＝1点）。同じ金額が何回も出てくるほど、確からしいとみなす
@@ -775,18 +698,13 @@ with tab2:
         if cur.empty:
             st.caption("該当する薬はありません（日数が入っている内服薬だけが対象です）。")
         else:
-            show = cur[["薬名", "数量", "日数", "用法", "病名", "日付", "終了予定"]].copy()
-            show["日付"] = show["日付"].dt.strftime("%Y-%m-%d")
-            show["終了予定"] = show["終了予定"].dt.strftime("%Y-%m-%d")
-            st.dataframe(show, hide_index=True)
+            table_with_detail(cur, ["薬名", "数量", "日数", "用法", "病名", "日付", "終了予定"], "tbl_cur")
 
         st.markdown("**薬ごとの処方履歴**")
         pick = st.selectbox("薬を選ぶ", ["（すべて）"] + sorted({n for n in rv["薬名"] if n}), key="rx_pick")
         hist = rv if pick == "（すべて）" else rv[rv["薬名"] == pick]
         hist = hist.sort_values("日付", ascending=False)
-        show = hist[["日付", "受診者", "薬名", "数量", "日数", "用法", "病名", "処方元"]].copy()
-        show["日付"] = show["日付"].dt.strftime("%Y-%m-%d")
-        st.dataframe(show, hide_index=True)
+        table_with_detail(hist, ["日付", "受診者", "薬名", "数量", "日数", "用法", "病名", "処方元"], "tbl_hist")
         st.caption("※ 薬の名前や量は、読み取りの誤りがありえます。原本（調剤明細書・お薬手帳）を正としてください。")
 
         st.markdown("**病名ごとの記録**（その病名での受診と、処方された薬）")
@@ -801,15 +719,11 @@ with tab2:
             visits = df_all[df_all["病名"].apply(has)].sort_values("日付", ascending=False)
             if who != "すべて":
                 visits = visits[visits["受診者"] == who]
-            v_show = visits[["日付", "受診者", "区分", "医療機関", "メモ"]].copy()
-            v_show["日付"] = v_show["日付"].dt.strftime("%Y-%m-%d")
             st.caption("受診・調剤の記録")
-            st.dataframe(v_show, hide_index=True)
+            table_with_detail(visits, ["日付", "受診者", "区分", "医療機関", "メモ"], "tbl_visits")
             drugs_c = rv[rv["病名"].apply(has)].sort_values("日付", ascending=False)
-            d_show = drugs_c[["日付", "薬名", "数量", "日数", "用法"]].copy()
-            d_show["日付"] = d_show["日付"].dt.strftime("%Y-%m-%d")
             st.caption("この病名で処方された薬")
-            st.dataframe(d_show, hide_index=True)
+            table_with_detail(drugs_c, ["日付", "薬名", "数量", "日数", "用法"], "tbl_drugs_c")
 
         with st.expander("処方の記録を修正・削除する"):
             edit_view = rx.copy()
