@@ -12,7 +12,8 @@ import streamlit as st
 
 import ocr_core
 from kakeibo_sync import monthly_totals, sync_month_to_kakeibo
-from ocr_core import find_dates, normalize_text, prepare_image
+from ocr_core import find_dates, mask_sensitive, normalize_text, prepare_image
+from receipt_parser import parse_receipt
 from ocr_core import to_jpeg as _to_jpeg
 
 st.set_page_config(page_title="医療費アプリ", page_icon="🏥")
@@ -838,8 +839,8 @@ with tab3:
             with st.expander(f"読み取った文字：{r['name']}"):
                 full = "\n\n".join(f"[{eng}]\n{r.get(key, '')}" for eng, key in CMP_ENGINES)
                 st.download_button(
-                    "この読み取り結果をテキストファイルで保存",
-                    data=full.encode("utf-8"),
+                    "この読み取り結果をテキストファイルで保存（会員番号などの長い番号は伏せ字になります）",
+                    data=mask_sensitive(full).encode("utf-8"),
                     file_name=f"ocr_{Path(r['name']).stem}.txt",
                     mime="text/plain",
                     key=f"cmp_dl_{r['name']}",
@@ -849,3 +850,23 @@ with tab3:
                 c1.text(r.get("v_crop") or "（なし）")
                 c2.markdown("**Vision(元の写真)**")
                 c2.text(r.get("v_orig") or "（なし）")
+                rp = parse_receipt(r.get("v_orig") or r.get("v_crop") or "")
+                if rp["items"]:
+                    st.markdown("**🧾 レシートとして解析した結果**（Vision(元の写真)の文字から）")
+                    st.caption(
+                        f"店：{rp['store'] or '—'} ／ 日付：{rp['date'] or '—'}"
+                        + (f"（別の読み方：{rp['date_alt']}）" if rp["date_alt"] else "")
+                        + f" ／ 支払：{rp['payment'] or '—'} ／ 合計：{rp['total'] if rp['total'] is not None else '—'}"
+                    )
+                    st.dataframe(pd.DataFrame([{
+                        "商品": it["name"], "金額": it["gross"], "値引": it["discount"], "差引": it["net"],
+                        "税率": f"{it['rate']}%" if it.get("rate") else "", "カテゴリ": it["category"],
+                    } for it in rp["items"]]), hide_index=True)
+                    st.write("カテゴリ別の合計：", {k: f"{v:,}円" for k, v in rp["by_category"].items()})
+                    ck = rp["checks"]
+                    st.write(
+                        "検算：合計と" + ("一致 ✅" if ck["合計と一致"] else f"不一致 ⚠️（商品の合計 {ck['商品の合計']:,}円）")
+                        + ("、税率別の小計と" + ("一致 ✅" if ck["税率別の小計と一致"] else "不一致 ⚠️") if "税率別の小計と一致" in ck else "")
+                    )
+                    for w in rp["warnings"]:
+                        st.warning(w)
