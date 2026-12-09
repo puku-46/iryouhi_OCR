@@ -1,6 +1,5 @@
 
 Medical app
- · PY
 import datetime
 import hashlib
 import hmac
