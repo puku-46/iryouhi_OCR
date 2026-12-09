@@ -1,5 +1,3 @@
-
-Medical app
 import datetime
 import hashlib
 import hmac
