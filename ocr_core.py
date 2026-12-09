@@ -14,6 +14,7 @@
     tesseract_text                : Tesseract で読み取る（Visionが使えないときの予備）
     read_text                     : Vision を主役に、だめなら Tesseract に切り替える
     normalize_text / find_dates   : 書類を問わず使える、文字の整形と日付の拾い出し
+    mask_sensitive                : 長い番号（会員番号・カード番号）を伏せ字にする
 """
 import base64
 import datetime
@@ -49,6 +50,12 @@ def find_dates(text):
     for y, m, d in re.findall(r"\bR\s*(\d{1,2})\s*[./]\s*(\d{1,2})\s*[./]\s*(\d{1,2})", text):
         add(2018 + int(y), int(m), int(d))
     return found
+
+
+def mask_sensitive(text):
+    """カード番号・会員番号のような、長い数字の並びを伏せ字にする（テキストを人に送る前などに使う）"""
+    t = re.sub(r"\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{3,4}", "●●●●-●●●●-●●●●-●●●●", text)
+    return re.sub(r"(?<![\d,.])\d{9,}(?![\d,.])", lambda m: "●" * len(m.group()), t)
 
 
 # ==========================================
