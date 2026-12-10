@@ -280,6 +280,14 @@ def vision_text(img_bytes):
     return ocr_core.vision_text(img_bytes, info)
 
 
+def vision_text_and_lines(img_bytes):
+    """Visionを1回だけ呼んで、（読み取った順の文字, 位置から組み立てた行の文字）を返す"""
+    info = _creds_info()
+    if info is None:
+        raise RuntimeError("Secrets に Google の認証情報がありません")
+    return ocr_core.vision_text_and_lines(img_bytes, info)
+
+
 @st.cache_data(ttl=600, show_spinner="読み取り中…")
 def ocr_cached(img_bytes, psm, binarize, autocrop):
     """Tesseract の読み取り結果（そのまま）。Tesseract が無いときは "__NOT_FOUND__"。"""
@@ -778,10 +786,16 @@ with tab3:
             row = {"name": f.name, "err": []}
             raw = ocr_cached(data, 6, False, True)
             row["tess"] = "" if raw == "__NOT_FOUND__" else normalize_text(raw)
+            row["v_orig_lines"] = ""
             for key, crop in (("v_crop", True), ("v_orig", False)):
                 try:
                     jpg = _to_jpeg(prepare_image(data, crop))
-                    row[key] = normalize_text(vision_text(jpg))
+                    if key == "v_orig":
+                        t, ln = vision_text_and_lines(jpg)          # 元の写真は、位置から組み立てた行も取得する
+                        row[key] = normalize_text(t)
+                        row["v_orig_lines"] = normalize_text(ln)
+                    else:
+                        row[key] = normalize_text(vision_text(jpg))
                 except Exception as e:
                     row[key] = ""
                     row["err"].append(f"{key}: {type(e).__name__}: {e}")
@@ -838,6 +852,7 @@ with tab3:
         for r in results:
             with st.expander(f"読み取った文字：{r['name']}"):
                 full = "\n\n".join(f"[{eng}]\n{r.get(key, '')}" for eng, key in CMP_ENGINES)
+                full += f"\n\n[Vision(元の写真)を位置から組み立てた行]\n{r.get('v_orig_lines', '')}"
                 st.download_button(
                     "この読み取り結果をテキストファイルで保存（会員番号などの長い番号は伏せ字になります）",
                     data=mask_sensitive(full).encode("utf-8"),
@@ -850,9 +865,12 @@ with tab3:
                 c1.text(r.get("v_crop") or "（なし）")
                 c2.markdown("**Vision(元の写真)**")
                 c2.text(r.get("v_orig") or "（なし）")
-                rp = parse_receipt(r.get("v_orig") or r.get("v_crop") or "")
+                if r.get("v_orig_lines"):
+                    with st.expander("位置から組み立てた行（Vision(元の写真)）"):
+                        st.text(r["v_orig_lines"])
+                rp = parse_receipt(r.get("v_orig") or r.get("v_crop") or "", lines_text=r.get("v_orig_lines") or None)
                 if rp["items"]:
-                    st.markdown("**🧾 レシートとして解析した結果**（Vision(元の写真)の文字から）")
+                    st.markdown(f"**🧾 レシートとして解析した結果**（採用した読み方：{rp['source']}）")
                     st.caption(
                         f"店：{rp['store'] or '—'} ／ 日付：{rp['date'] or '—'}"
                         + (f"（別の読み方：{rp['date_alt']}）" if rp["date_alt"] else "")
