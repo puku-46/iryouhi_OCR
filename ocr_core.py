@@ -11,6 +11,7 @@
     prepare_image / crop_document : 写真の下ごしらえ（向きの補正、領収書の切り抜き）
     to_jpeg                       : 読み取りに送るJPEGの作成
     vision_text / vision_annotate : Google Cloud Vision で読み取る（REST、追加の部品は不要）
+    rebuild_lines / vision_text_and_lines : 単語の位置から、同じ高さの文字を1行にまとめ直す
     tesseract_text                : Tesseract で読み取る（Visionが使えないときの予備）
     read_text                     : Vision を主役に、だめなら Tesseract に切り替える
     normalize_text / find_dates   : 書類を問わず使える、文字の整形と日付の拾い出し
@@ -166,6 +167,69 @@ def vision_annotate(jpeg_bytes, creds_info):
 def vision_text(jpeg_bytes, creds_info):
     """Vision で読み取った文字（全文）を返す"""
     return vision_annotate(jpeg_bytes, creds_info).get("fullTextAnnotation", {}).get("text", "")
+
+
+def rebuild_lines(annotation):
+    """Visionの応答（単語の位置つき）から、同じ高さに並んだ単語を1行にまとめた文字を作る。
+    表のあるレシートでは、読み取りの順番が「商品名がまとまって先、金額があと」のように、
+    ばらばらになることがあります。位置から組み立て直すと、商品名と金額が同じ行に戻ります。
+    写真が傾いていても、単語の向きから傾きを求めて補正します。"""
+    import math
+
+    words = []
+    for page in annotation.get("fullTextAnnotation", {}).get("pages", []):
+        for block in page.get("blocks", []):
+            for para in block.get("paragraphs", []):
+                for w in para.get("words", []):
+                    text = "".join(sym.get("text", "") for sym in w.get("symbols", []))
+                    v = w.get("boundingBox", {}).get("vertices", [])
+                    if not text or len(v) < 4:
+                        continue
+                    words.append((text, [(p.get("x", 0), p.get("y", 0)) for p in v]))
+    if not words:
+        return ""
+
+    angs = sorted(math.atan2(p[1][1] - p[0][1], p[1][0] - p[0][0]) for _, p in words)
+    th = angs[len(angs) // 2]                              # 文字の並ぶ向き（傾き）
+    c, s = math.cos(th), math.sin(th)
+
+    items = []
+    for text, p in words:
+        cx = sum(x for x, _ in p) / 4
+        cy = sum(y for _, y in p) / 4
+        x, y = cx * c + cy * s, -cx * s + cy * c           # 傾きを戻した座標
+        h = max(abs((p[3][1] - p[0][1]) * c - (p[3][0] - p[0][0]) * s), 1.0)
+        w = max(abs((p[1][0] - p[0][0]) * c + (p[1][1] - p[0][1]) * s), 1.0)
+        items.append({"t": text, "x": x, "y": y, "h": h, "w": w})
+
+    med_h = sorted(i["h"] for i in items)[len(items) // 2]
+    items.sort(key=lambda i: i["y"])
+    lines, cur = [], []
+    for it in items:
+        if cur and abs(it["y"] - sum(i["y"] for i in cur) / len(cur)) > 0.5 * med_h:
+            lines.append(cur)
+            cur = []
+        cur.append(it)
+    if cur:
+        lines.append(cur)
+
+    out = []
+    for ln in lines:
+        ln.sort(key=lambda i: i["x"])
+        text = ""
+        for k, it in enumerate(ln):
+            if k:
+                gap = (it["x"] - it["w"] / 2) - (ln[k - 1]["x"] + ln[k - 1]["w"] / 2)
+                text += " " if gap > 0.35 * med_h else ""
+            text += it["t"]
+        out.append(text)
+    return "\n".join(out)
+
+
+def vision_text_and_lines(jpeg_bytes, creds_info):
+    """Vision を1回だけ呼んで、（読み取った順の文字, 位置から組み立てた行の文字）を返す"""
+    ann = vision_annotate(jpeg_bytes, creds_info)
+    return ann.get("fullTextAnnotation", {}).get("text", ""), rebuild_lines(ann)
 
 
 def tesseract_text(img_bytes, psm=6, binarize=False, autocrop=True, tesseract_cmd=None):
