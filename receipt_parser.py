@@ -25,6 +25,9 @@ TAX_CODE_RATE = {"T": 10, "E": 8}
 
 # カテゴリの候補（キーワードは、商品名に含まれていたら、そのカテゴリにする。小文字で比較）
 CATEGORY_KEYWORDS = [
+    ("その他", ["ユーロ", "ドル", "外貨", "両替", "ウォン", "バーツ", "チケット", "商品券", "切手", "ギフト券", "金券",
+              "quo", "qu0", "クオカード", "図書カード", "テレカ", "プリペイド"]),
+    ("外食", ["モーニング", "ランチ", "ディナー", "定食", "ドリンクバー", "食べ放題", "コース料理"]),
     ("サプリ・市販薬", ["サプリ", "ビタミン", "風邪薬", "胃腸薬", "鎮痛", "目薬", "湿布", "ドリンク剤", "プロテイン"]),
     ("ペット", ["ドッグ", "キャット", "猫砂", "ペットシーツ", "ペット", "犬用", "猫用"]),
     ("家電", ["テレビ", "冷蔵庫", "洗濯機", "掃除機", "エアコン", "電子レンジ", "炊飯器", "ドライヤー", "ヒーター",
@@ -85,6 +88,19 @@ def _amount_after(lines, i, key):
     return n
 
 
+def _is_header_line(s):
+    """店名の住所・電話・日付・時刻・番号など、商品ではない行"""
+    if re.search(r"\d{4}\s*[年/.\-]\s*\d{1,2}\s*[月/.\-]|\d{1,2}\s*:\s*\d{2}|\d{1,2}\s*時\s*\d{1,2}\s*分|\b0\d{1,3}-\d{2,4}-\d{3,4}\b", s):
+        return True
+    if re.search(r"https?://|www\.", s):
+        return True
+    if re.search(r"TEL|領収|登録番号|発行|担当|名\s*称|No\.|NO\.", s):
+        return True
+    if re.search(r"[都道府県市区町村郡]", s) and re.search(r"\d+-\d+", s):
+        return True
+    return False
+
+
 def _is_noise(s):
     """商品名ではない行（数字・記号だけ、商品コードなど）"""
     return len(re.findall(r"[ぁ-んァ-ン一-龥A-Za-z]", s)) < 2
@@ -93,7 +109,19 @@ def _is_noise(s):
 # ==========================================
 # カテゴリ
 # ==========================================
-def suggest_category(name, rate=None, dictionary=None):
+# 外食のお店（店名に含まれていたら、外食とみなす）
+DINING_STORES = ["千疋屋", "スターバックス", "ドトール", "タリーズ", "マクドナルド", "ガスト", "サイゼリヤ", "吉野家", "すき家",
+                 "松屋", "コメダ", "モスバーガー", "ケンタッキー", "ミスタードーナツ", "ロイヤルホスト", "くら寿司", "スシロー"]
+
+
+def _dining_hint(text, store=""):
+    """レストラン・フードコートなど、外食のレシートらしいか（「FOOD COURT」「1人」の行、外食のお店の名前）"""
+    if re.search(r"FOOD\s*COURT|フードコート|^\s*\d+\s*人\s*$", text, re.I | re.M):
+        return True
+    return any(w in (store or "") or w in text[:400] for w in DINING_STORES)
+
+
+def suggest_category(name, rate=None, dictionary=None, dining=False):
     """商品名と税率から、カテゴリを推測する。
     dictionary は、自分で直した結果を貯めたもの（{商品名の一部: カテゴリ}）。最優先で使う。"""
     low = name.lower()
@@ -102,7 +130,9 @@ def suggest_category(name, rate=None, dictionary=None):
             return cat
     for cat, words in CATEGORY_KEYWORDS:
         if any(w.lower() in low for w in words):
-            return cat
+            return "外食" if (dining and cat == "食費") else cat
+    if dining:
+        return "外食"            # 外食のレシートで、ほかに当てはまるものがなければ外食
     if rate == 8:
         return "食費"           # 軽減税率（8%）は、食品・飲料であることが多い
     return "その他"
@@ -156,38 +186,66 @@ def _parse_form_a(region):
 
 
 # ==========================================
-# 形B：商品名と金額が同じ行に並ぶ一般的なレシート
+# 形B：商品名と金額が同じ行に並ぶレシート（位置から組み立てた行も、これで読む）
 # ==========================================
+_AMT = r"(?P<amt>\d{1,3}(?:,\d{3})+|\d{1,6})"
 _LINE_B = re.compile(
-    r"^(?P<name>.*?[ぁ-んァ-ン一-龥A-Za-z].*?)\s*[¥￥]?\s*(?P<neg>[-▲△])?\s*"
-    r"(?P<amt>\d{1,3}(?:,\d{3})+|\d{2,6})\s*(?P<mark>※|\*|軽|T|E)?\s*$"
+    r"^(?P<name>.*?[ぁ-んァ-ン一-龥A-Za-z].*?)(?:\s*[¥￥]\s*|\s+|(?<=[ぁ-んァ-ン一-龥]))(?P<neg1>[-▲△])?\s*" + _AMT +
+    r"\s*(?P<neg2>-)?\s*(?P<mark>※|\*|軽|T|E)?\s*$"
 )
+_TRAIL = re.compile(r"^(?:[\d,.@¥￥*※×x#\-]+|\d+(?:枚|点|回))$")
+_LEAD = re.compile(r"^\d[\d\-]{5,}$")
+
+
+def _clean_name(name):
+    """商品名の後ろにくっついた、商品コード・数量・単価（1768085、1、@3679 など）を取り除く"""
+    toks = re.sub(r"\s+", " ", name).strip(" ¥￥").split(" ")
+    while len(toks) > 1 and _TRAIL.match(toks[-1]):
+        toks.pop()
+    while len(toks) > 1 and _LEAD.match(toks[0]):        # 先頭の商品コード（928-9532-095 など）
+        toks.pop(0)
+    out = " ".join(toks)
+    out = re.sub(r"\[非\]|\(売\)|\(買\)", "", out).strip()
+    return out
+
+
+def _real_letters(name):
+    return len(re.findall(r"[ぁ-んァ-ン一-龥A-Za-z]", re.sub(r"\d+\s*(?:枚|点|回)", "", name)))
 
 
 def _parse_form_b(region):
-    items, warnings, last = [], [], None
+    items, warnings, last, pending = [], [], None, None
     for s in region:
         s = s.strip()
-        # 日付・時刻・電話番号は、商品ではない
-        if re.search(r"\d{4}\s*[年/.\-]\s*\d{1,2}\s*[月/.\-]|\d{1,2}\s*:\s*\d{2}|\d{2,4}-\d{2,4}-\d{3,4}", s):
+        if not s or _is_header_line(s):
             continue
         m = _LINE_B.match(s)
         if not m:
+            # 金額のない行：商品名かもしれないので覚えておく（次の行に金額が来る型）
+            if not _is_noise(s) and not any(w in s for w in SKIP_WORDS):
+                pending = _clean_name(s)
             continue
-        name = re.sub(r"\s+", " ", m.group("name")).strip(" ¥￥")
-        if any(w in name for w in SKIP_WORDS) or _is_noise(name):
+        raw = m.group("name")
+        if any(w in raw for w in SKIP_WORDS) and not raw.upper().startswith("CPN"):
             continue
-        if re.search(r"\d-\s*$", name) or (re.search(r"[都道府県市区町村郡]", name) and re.search(r"\d+-\d+", s)):
-            continue                                        # 住所（番地）の行
         amt = _num(m.group("amt"))
         mark = m.group("mark")
-        is_discount = bool(m.group("neg")) or any(w in name for w in DISCOUNT_WORDS)
-        if is_discount and last is not None:
-            last["discount"] += amt
-            last.setdefault("coupons", []).append(name)
+        name = _clean_name(re.sub(r"^CPN\s*", "", raw, flags=re.I))
+        is_cpn = raw.upper().startswith("CPN")
+        is_discount = is_cpn or bool(m.group("neg1") or m.group("neg2")) or any(w in raw for w in DISCOUNT_WORDS)
+        if is_discount:
+            if last is not None:
+                last["discount"] += amt                       # 値引きは、直前の商品にかける
+                last.setdefault("coupons", []).append(name)
             continue
-        rate = 8 if mark in ("※", "軽") else None
-        last = {"name": name, "gross": amt, "discount": 0, "code": mark or "", "rate": rate}
+        if _real_letters(name) < 2:                          # 「1枚 @3679」のように商品名が無い行：直前の名前を使う
+            if pending is None:
+                continue
+            name = pending
+        pending = None
+        rate = TAX_CODE_RATE.get(mark) if mark in ("T", "E") else (8 if mark in ("※", "軽") else None)
+        code = "非" if re.search(r"\[非\]|非課税", raw) else (mark or "")
+        last = {"name": name, "gross": amt, "discount": 0, "code": code, "rate": rate}
         items.append(last)
     return items, warnings
 
@@ -196,6 +254,10 @@ def _parse_form_b(region):
 # 全体
 # ==========================================
 def _find_store(lines):
+    for l in lines:
+        m = re.search(r"(?:売場名|店名)\s*[:：]\s*(\S+)", l)
+        if m:
+            return m.group(1)
     joined = "\n".join(lines[:15])
     for key, label in STORE_NAMES:
         if key.lower() in joined.lower():
@@ -234,7 +296,9 @@ def _find_payment(text):
         return "QR"
     if re.search(r"Suica|PASMO|nanaco|WAON|QUICPay|iD|交通系|電子マネー", text, re.I):
         return "電子マネー"
-    if re.search(r"現金|お預り|お釣", text):
+    if re.search(r"商品券|ギフト券|図書券", text):
+        return "商品券"
+    if re.search(r"現金|お預か?り|お釣", text):
         return "現金"
     return ""
 
@@ -253,8 +317,46 @@ def _tax_subtotals(lines):
     return out
 
 
-def parse_receipt(text, dictionary=None):
-    """レシートの文字を解析して、辞書で返す"""
+def _find_total(lines):
+    """合計を探す。金額が数行あとに離れて読み取られる場合は、「¥」つきの金額を優先する。"""
+    for i, l in enumerate(lines):
+        if re.search(r"合計", l) and not re.search(r"小計|税|対象|商品合計", l):
+            tail = l.split("合計", 1)[1]
+            m = re.search(r"[¥￥]\s*(\d[\d,]*)", tail)
+            if m:
+                return _num(m.group(1))
+            for nxt in lines[i + 1:i + 10]:
+                if re.search(r"登録番号", nxt):
+                    break
+                m = re.search(r"[¥￥]\s*(\d[\d,]*)", nxt)
+                if m:
+                    return _num(m.group(1))
+            n = _first_number(tail)
+            if n is None and i + 1 < len(lines):
+                n = _first_number(lines[i + 1])
+            if n:
+                return n
+    for i, l in enumerate(lines):
+        if "領収金額" in l:
+            n = _amount_after(lines, i, "領収金額")
+            if n:
+                return n
+    # どこにも「合計」の金額が見つからないとき：何回も出てくる金額（小計・合計・税率別の対象に同じ額が並ぶ）を合計とみなす
+    counts = {}
+    for l in lines:
+        if _is_header_line(l) or re.search(r"お預|お釣|釣銭|消費税|税等|%", l):
+            continue
+        for m in re.finditer(r"\d{1,3}(?:,\d{3})+|\d{3,6}", l):
+            v = _num(m.group())
+            counts[v] = counts.get(v, 0) + 1
+    if counts:
+        v, c = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
+        if c >= 3:
+            return v
+    return None
+
+
+def _analyze(text, dictionary=None):
     text = _clean(text)
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     store = _find_store(lines)
@@ -263,7 +365,9 @@ def parse_receipt(text, dictionary=None):
     start = next((i + 1 for i, l in enumerate(lines) if l.strip("* ") in ("売上", "ご購入明細")), 0)
     end = next((i for i, l in enumerate(lines) if i >= start and re.search(r"合計|小計", l)), len(lines))
     region = lines[start:end]
+    total = _find_total(lines)
 
+    dining = _dining_hint(text, store)
     n_codes = sum(1 for l in region if _PRICE_CODE.match(l))
     if n_codes >= 2:
         items, warnings = _parse_form_a(region)
@@ -272,27 +376,23 @@ def parse_receipt(text, dictionary=None):
         items, warnings = _parse_form_b(region)
         form = "B"
 
+    if not items and total:
+        # 商品を拾えなかったとき：商品名らしい最後の行に、合計を当てて1行にする
+        names = [_clean_name(l) for l in region
+                 if not _is_header_line(l) and not _is_noise(l) and not any(w in l for w in SKIP_WORDS)]
+        names = [n for n in names if n and n != store]
+        if names:
+            items = [{"name": names[-1], "gross": total, "discount": 0,
+                      "code": "非" if re.search(r"\[非\]|非課税", text) else "", "rate": None}]
+            warnings.append("商品の金額を拾えなかったので、合計を1行にしました。")
+
     for it in items:
         it["net"] = it["gross"] - it["discount"]
-        it["category"] = suggest_category(it["name"], it.get("rate"), dictionary)
+        it["category"] = suggest_category(it["name"], it.get("rate"), dictionary, dining)
 
-    total = None
-    for i, l in enumerate(lines):
-        if re.search(r"合計", l) and "小計" not in l:
-            total = _amount_after(lines, i, "合計")
-            if total:
-                break
-    if total is None:
-        for i, l in enumerate(lines):
-            if "領収金額" in l:
-                total = _amount_after(lines, i, "領収金額")
-                break
-
-    by_cat = {}
+    by_cat, by_rate = {}, {}
     for it in items:
         by_cat[it["category"]] = by_cat.get(it["category"], 0) + it["net"]
-    by_rate = {}
-    for it in items:
         if it.get("rate"):
             by_rate[it["rate"]] = by_rate.get(it["rate"], 0) + it["net"]
 
@@ -308,3 +408,21 @@ def parse_receipt(text, dictionary=None):
         "total": total, "items": items, "by_category": by_cat, "by_rate": by_rate,
         "checks": checks, "warnings": warnings, "form": form,
     }
+
+
+def parse_receipt(text, dictionary=None, lines_text=None):
+    """レシートの文字を解析して、辞書で返す。
+    text       … Vision が読み取った順の文字
+    lines_text … 単語の位置から組み立て直した行の文字（あれば、両方を試して、合計と合うほうを採用する）"""
+    cands = []
+    if lines_text:
+        r = _analyze(lines_text, dictionary)
+        r["source"] = "位置から組み立てた行"
+        cands.append(r)
+    r = _analyze(text, dictionary)
+    r["source"] = "読み取った順"
+    cands.append(r)
+    good = [c for c in cands if c["items"] and c["checks"]["合計と一致"]]
+    if good:
+        return good[0]
+    return max(cands, key=lambda c: len(c["items"]))
